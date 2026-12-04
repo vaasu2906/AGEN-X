@@ -1,0 +1,21 @@
+# Core - required for Objectives 1 & 2 (works with zero setup / no API key)
+pytest>=8.0.0
+openpyxl>=3.1.0
+python-dotenv>=1.0.0
+
+# LangChain / LangGraph integration
+langchain-core>=1.6.0
+langgraph>=1.2.0
+
+# Sovereign Model Layer (Objective 9 / paper Section 4) - role-routed
+# calls to locally hosted models (Hermes 3, Qwen2.5-Coder, DeepSeek-
+# Coder-V2) served through Ollama/vLLM's OpenAI-compatible endpoint.
+requests>=2.31.0
+pyyaml>=6.0
+
+# Optional - only used as an explicitly opted-into cloud dev fallback
+anthropic>=0.40.0
+
+# API and Server
+fastapi>=0.115.0
+uvicorn>=0.30.0

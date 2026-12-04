@@ -1,0 +1,7 @@
+column_name,data_type,sample_value_1,sample_value_2,sample_value_3,nullable,description
+user_id,integer,1,2,3,No,"Unique user identifier (1 to 2,000). Anonymised; no names or contact details."
+group,string (categorical),Control,Variant,Variant,No,Test group the user was assigned to: Control (current campaign) or Variant (new campaign).
+channel,string (categorical),Email,Email,Email,No,"Marketing channel the user saw the campaign through: Email, Social or Search."
+age,integer (years),43,56,43,No,User age in years (18 to 64).
+converted,binary integer,1,0,0,No,"1 = user made a purchase (converted), 0 = did not convert. Primary metric."
+revenue,float (2 dp),70.85,0.00,0.00,No,Revenue from the user (currency assumed INR). 0 for non-converting users. Secondary metric.

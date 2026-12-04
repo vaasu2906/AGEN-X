@@ -1,0 +1,69 @@
+{
+  "tools": [
+    {
+      "name": "database",
+      "module": "src.tools.connectors.db_connector",
+      "class": "DBConnector"
+    },
+    {
+      "name": "email",
+      "module": "src.tools.connectors.mail_connector",
+      "class": "MailConnector"
+    },
+    {
+      "name": "crm",
+      "module": "src.tools.connectors.crm_connector",
+      "class": "CRMConnector"
+    },
+    {
+      "name": "spreadsheet",
+      "module": "src.tools.connectors.sheets_connector",
+      "class": "SheetsConnector"
+    },
+    {
+      "name": "coder",
+      "module": "src.tools.connectors.coder_connector",
+      "class": "CoderConnector"
+    },
+    {
+      "name": "extractor",
+      "module": "src.tools.connectors.extractor_connector",
+      "class": "ExtractorConnector"
+    },
+    {
+      "name": "filesystem",
+      "module": "src.tools.connectors.filesystem_connector",
+      "class": "FilesystemConnector"
+    },
+    {
+      "name": "shell",
+      "module": "src.tools.connectors.shell_connector",
+      "class": "ShellConnector"
+    },
+    {
+      "name": "web_search",
+      "module": "src.tools.connectors.web_search_connector",
+      "class": "WebSearchConnector"
+    },
+    {
+      "name": "github",
+      "module": "src.tools.connectors.github_connector",
+      "class": "GitHubConnector"
+    },
+    {
+      "name": "rag",
+      "module": "src.tools.connectors.rag_connector",
+      "class": "RAGConnector"
+    },
+    {
+      "name": "mcp",
+      "module": "src.tools.connectors.mcp_connector",
+      "class": "MCPConnector"
+    },
+    {
+      "name": "railway",
+      "module": "src.tools.connectors.railway_connector",
+      "class": "RailwayConnector"
+    }
+  ]
+}
