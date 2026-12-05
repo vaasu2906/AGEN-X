@@ -20,6 +20,8 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react'
+import { useAuth } from '../context/AuthContext'
+import AttachmentPicker from '../components/common/AttachmentPicker'
 import api from '../lib/api'
 
 const STARTER_PROMPTS = [
@@ -30,6 +32,7 @@ const STARTER_PROMPTS = [
 ]
 
 export default function AgentChatPage() {
+  const { user } = useAuth()
   const [sessions, setSessions] = useState([])
   const [activeId, setActiveId] = useState(null)
   const [activeSession, setActiveSession] = useState(null)
@@ -41,8 +44,14 @@ export default function AgentChatPage() {
   const [fileContent, setFileContent] = useState('')
   const [streamingText, setStreamingText] = useState('')
   const [approving, setApproving] = useState(false)
+  const [draftTo, setDraftTo] = useState('')
+  const [draftSubject, setDraftSubject] = useState('')
+  const [draftBody, setDraftBody] = useState('')
+  const [draftAttachments, setDraftAttachments] = useState([])
+  const [emailAttachments, setEmailAttachments] = useState([])
   const [uploadingAttachment, setUploadingAttachment] = useState(false)
   const bottomRef = useRef(null)
+  const messagesContainerRef = useRef(null)
 
   async function loadSessions() {
     try {
@@ -91,8 +100,13 @@ export default function AgentChatPage() {
   }, [activeId])
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [activeSession?.messages?.length, streamingText])
+    const el = messagesContainerRef.current
+    if (!el) return
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160
+    if (nearBottom || streamingText || sending || activeSession?.status === 'running') {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [activeSession?.messages?.length, streamingText, sending, activeSession?.status])
 
   async function handleNewSession() {
     setError('')
@@ -141,6 +155,17 @@ export default function AgentChatPage() {
     }
   }
 
+  useEffect(() => {
+    const pending = activeSession?.pending_approval
+    if (pending?.category === 'send_email') {
+      const args = pending.args || {}
+      setDraftTo(String(args.to || user?.email || ''))
+      setDraftSubject(String(args.subject || ''))
+      setDraftBody(String(args.body || ''))
+      setDraftAttachments(Array.isArray(args.attachments) ? args.attachments : [])
+    }
+  }, [activeSession?.pending_approval?.id, user?.email])
+
   async function handleSend(text = input) {
     const clean = text.trim()
     if (!clean || sending) return
@@ -159,7 +184,8 @@ export default function AgentChatPage() {
       const sinceId = activeSession?.events?.length
         ? activeSession.events[activeSession.events.length - 1].id
         : 0
-      const updated = await api.sendAgentMessage(sid, clean, true)
+      const updated = await api.sendAgentMessage(sid, clean, true, emailAttachments)
+      setEmailAttachments([])
       setActiveSession(updated)
       setSessions((prev) => prev.map((s) => (s.session_id === sid ? updated : s)))
       setInput('')
@@ -176,7 +202,22 @@ export default function AgentChatPage() {
     setApproving(true)
     setError('')
     try {
-      const updated = await api.approveAgentAction(activeId, approved)
+      const updatedArgs =
+        approved && activeSession?.pending_approval?.category === 'send_email'
+          ? {
+              to: draftTo,
+              subject: draftSubject,
+              body: draftBody,
+              attachments: draftAttachments.map((a) => ({
+                attachment_id: a.attachment_id,
+                filename: a.filename,
+                content_type: a.content_type,
+                size_bytes: a.size_bytes,
+                is_image: a.is_image,
+              })),
+            }
+          : null
+      const updated = await api.approveAgentAction(activeId, approved, updatedArgs)
       setActiveSession(updated)
       setSessions((prev) => prev.map((s) => (s.session_id === activeId ? updated : s)))
     } catch (err) {
@@ -295,8 +336,19 @@ export default function AgentChatPage() {
       <section className="flex flex-col rounded-2xl border border-line bg-[#141512] lg:col-span-6 lg:h-[calc(100vh-118px)]">
         <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
           <div className="flex items-center gap-2.5">
-            <span className="grid h-8 w-8 place-items-center rounded-lg bg-lime/10 text-lime">
-              <Sparkles size={16} />
+            <span
+              className={`grid h-8 w-8 place-items-center rounded-lg bg-lime/10 text-lime ${
+                sending || activeSession?.status === 'running' ? 'ring-1 ring-lime/40' : ''
+              }`}
+            >
+              <Sparkles
+                size={16}
+                className={
+                  sending || activeSession?.status === 'running'
+                    ? 'animate-spin [animation-duration:2.2s]'
+                    : ''
+                }
+              />
             </span>
             <div>
               <h1 className="text-sm font-bold text-white">Autonomous Agent Workspace</h1>
@@ -305,16 +357,16 @@ export default function AgentChatPage() {
               </p>
             </div>
           </div>
-          {activeSession?.status === 'running' && (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-500/15 px-3 py-1 text-[10px] font-semibold text-blue-300">
-              <Loader2 size={12} className="animate-spin" />
-              Running autonomously...
+          {(sending || activeSession?.status === 'running') && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-lime/25 bg-lime/10 px-3 py-1 text-[10px] font-semibold text-lime">
+              <Sparkles size={12} className="animate-spin [animation-duration:2s]" />
+              Generating response...
             </span>
           )}
         </div>
 
         {/* Messages */}
-        <div className="flex-1 space-y-4 overflow-y-auto p-5">
+        <div ref={messagesContainerRef} className="flex-1 space-y-4 overflow-y-auto p-5">
           {messages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center text-center">
               <Bot size={34} className="mb-3 text-lime/70" />
@@ -367,10 +419,33 @@ export default function AgentChatPage() {
             ))
           )}
 
+          {(sending || activeSession?.status === 'running') && !streamingText && (
+            <div className="flex gap-3 justify-start">
+              <span className="mt-1 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-lime/15 text-lime ring-1 ring-lime/30">
+                <Sparkles size={15} className="animate-spin [animation-duration:2s]" />
+              </span>
+              <div className="max-w-[85%] rounded-2xl border border-lime/25 bg-[#191a17] px-4 py-3 text-xs leading-relaxed text-[#d6d6cf]">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-lime">Generating response</span>
+                  <span className="inline-flex gap-1">
+                    <span className="h-1.5 w-1.5 rounded-full bg-lime/80 animate-bounce [animation-delay:0ms]" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-lime/80 animate-bounce [animation-delay:150ms]" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-lime/80 animate-bounce [animation-delay:300ms]" />
+                  </span>
+                </div>
+                {tasks.find((t) => t.status === 'in_progress')?.title && (
+                  <p className="mt-1 text-[11px] text-[#9b9c95]">
+                    {tasks.find((t) => t.status === 'in_progress').title}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
           {streamingText && (
             <div className="flex gap-3 justify-start">
-              <span className="mt-1 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-lime/15 text-lime">
-                <Bot size={14} />
+              <span className="mt-1 grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-lime/15 text-lime ring-1 ring-lime/30">
+                <Sparkles size={15} className="animate-spin [animation-duration:2s]" />
               </span>
               <div className="max-w-[85%] rounded-2xl border border-lime/30 bg-[#191a17] px-4 py-3 text-xs leading-relaxed text-[#e6e6de]">
                 <pre className="whitespace-pre-wrap font-sans">{streamingText}</pre>
@@ -385,19 +460,76 @@ export default function AgentChatPage() {
                 <ShieldAlert size={18} className="mt-0.5 shrink-0 text-amber-300" />
                 <div className="flex-1">
                   <h3 className="text-xs font-bold uppercase tracking-wider text-amber-300">
-                    Permission Required: {pendingApproval.category}
+                    {pendingApproval.category === 'send_email'
+                      ? 'Email Draft Ready — Approval Required Before Sending'
+                      : `Permission Required: ${pendingApproval.category}`}
                   </h3>
-                  <p className="mt-1 text-xs text-[#deded7]">{pendingApproval.reason}</p>
-                  <pre className="mt-2 overflow-x-auto rounded-lg bg-[#11120f] p-2 font-mono text-[10px] text-[#aaa]">
-                    {JSON.stringify(pendingApproval.args, null, 2)}
-                  </pre>
+                  <p className="mt-1 text-xs text-[#deded7]">
+                    {pendingApproval.category === 'send_email'
+                      ? 'Review or edit the recipient, subject, and formatted email body below before sending.'
+                      : pendingApproval.reason}
+                  </p>
+                  {pendingApproval.category === 'send_email' ? (
+                    <div className="mt-3 space-y-2.5 rounded-xl border border-line bg-[#11120f] p-3">
+                      <div>
+                        <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-[#9c9d96]">
+                          To
+                        </label>
+                        <input
+                          type="email"
+                          value={draftTo}
+                          onChange={(e) => setDraftTo(e.target.value)}
+                          className="w-full rounded-lg border border-line bg-[#171815] px-2.5 py-1.5 text-xs text-[#efefe9] outline-none focus:border-lime/50"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-[#9c9d96]">
+                          Subject
+                        </label>
+                        <input
+                          type="text"
+                          value={draftSubject}
+                          onChange={(e) => setDraftSubject(e.target.value)}
+                          className="w-full rounded-lg border border-line bg-[#171815] px-2.5 py-1.5 text-xs font-medium text-[#efefe9] outline-none focus:border-lime/50"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-[#9c9d96]">
+                          Formatted Body
+                        </label>
+                        <textarea
+                          rows={7}
+                          value={draftBody}
+                          onChange={(e) => setDraftBody(e.target.value)}
+                          className="w-full resize-y rounded-lg border border-line bg-[#171815] px-2.5 py-2 text-xs leading-relaxed text-[#ecece5] outline-none focus:border-lime/50"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-[#9c9d96]">
+                          Attachments (Files &amp; Images)
+                        </label>
+                        <AttachmentPicker
+                          attachments={draftAttachments}
+                          onChange={setDraftAttachments}
+                          label="Attach file or image"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <pre className="mt-2 overflow-x-auto rounded-lg bg-[#11120f] p-2 font-mono text-[10px] text-[#aaa]">
+                      {JSON.stringify(pendingApproval.args, null, 2)}
+                    </pre>
+                  )}
                   <div className="mt-3 flex gap-2">
                     <button
                       onClick={() => handleApproval(true)}
                       disabled={approving}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-lime px-3.5 py-1.5 text-xs font-bold text-[#141512] hover:brightness-105 disabled:opacity-50"
                     >
-                      <Check size={13} /> Approve & Execute
+                      <Check size={13} />{' '}
+                      {pendingApproval.category === 'send_email'
+                        ? 'Approve & Send Email'
+                        : 'Approve & Execute'}
                     </button>
                     <button
                       onClick={() => handleApproval(false)}
@@ -424,6 +556,14 @@ export default function AgentChatPage() {
           className="border-t border-line p-4"
         >
           {error && <p className="mb-2 text-xs text-red-300">{error}</p>}
+          <div className="mb-2">
+            <AttachmentPicker
+              attachments={emailAttachments}
+              onChange={setEmailAttachments}
+              compact
+              label="Attach file/image to send with email"
+            />
+          </div>
           <div className="flex items-end gap-2 rounded-xl border border-[#373931] bg-[#191a17] p-2 focus-within:border-lime/40">
             <label
               title="Upload document, code, or image to Multimodal RAG"

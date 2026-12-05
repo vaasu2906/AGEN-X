@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import sys
 import threading
@@ -23,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from src.agents.planner import parse_email_intent
+from src.agents.planner import compose_email_with_llm, parse_email_intent
 from src.agents.project_scaffolder import generate_project_files
 from src.governance.approval_gate import (
     ApprovalGate,
@@ -33,11 +34,13 @@ from src.governance.approval_gate import (
 )
 from src.llm.client import LLMClient, LLMUnavailableError
 from src.llm.gateway import ModelGateway
+from src.llm.providers import check_ollama_status, llm_settings_store, start_local_ollama
 from src.memory.session_memory import SessionMemory, session_memory as default_session_memory
 from src.observability.audit_logger import AuditLogger, audit_logger as default_audit_logger
 from src.observability.tracer import start_span
 from src.tools.bootstrap import build_default_registry
 from src.tools.connectors.filesystem_connector import FilesystemConnector
+from src.tools.connectors.mail_connector import validate_email_address
 from src.tools.connectors.shell_connector import ShellConnector
 from src.tools.registry import ToolRegistry
 
@@ -60,7 +63,7 @@ Available tools:
 - "shell": {"command": "...", "timeout_seconds": 60}
 - "web_search": {"query": "...", "max_results": 5}
 - "github": {"action": "get_issue|get_repo|read_file|fork_repo|create_pr", "owner": "...", "repo": "...", "issue_number": 1, ...}
-- "email": {"to": "recipient@example.com", "subject": "...", "body": "..."}
+- "email": {"to": "recipient@example.com", "subject": "...", "body": "..."} (IMPORTANT: Always compose a full-fledged, properly formatted ready-to-send email with a concise Subject, a courteous Salutation, 2-3 well-written paragraphs in "body", and a polite closing & sign-off — NEVER echo the user's raw instruction or command!)
 - "database": {"operation": "query|execute", "sql": "..."}
 - "crm": {"object_type": "contact|deal", "action": "list|get|create|update", ...}
 - "spreadsheet": {"operation": "read|write|append", "sheet_name": "...", "rows": [...]}
@@ -101,6 +104,8 @@ class AgentSession:
     generated_project: Optional[Dict[str, Any]] = None
     events: List[Dict[str, Any]] = field(default_factory=list)
     user_email: Optional[str] = None
+    user_name: Optional[str] = None
+    staged_email_attachments: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -151,14 +156,40 @@ class AutonomousAgentEngine:
     def _load(self) -> None:
         if not self.store_path.exists():
             return
+        recovered = False
         try:
             raw = json.loads(self.store_path.read_text(encoding="utf-8"))
             if isinstance(raw, list):
                 for item in raw:
                     sess = AgentSession.from_dict(item)
+                    if sess.status == "running":
+                        sess.status = "failed"
+                        msg = "Previous turn was interrupted by a server restart. Please resend your message."
+                        sess.messages.append(
+                            {
+                                "id": f"msg_{uuid.uuid4().hex[:8]}",
+                                "role": "assistant",
+                                "content": msg,
+                                "timestamp": _iso_now(),
+                                "error": True,
+                            }
+                        )
+                        sess.events.append(
+                            {
+                                "id": len(sess.events) + 1,
+                                "timestamp": _iso_now(),
+                                "type": "error",
+                                "data": {"message": msg},
+                            }
+                        )
+                        sess.updated_at = _iso_now()
+                        recovered = True
                     self._sessions[sess.session_id] = sess
         except Exception:
             self._sessions = {}
+            return
+        if recovered:
+            self._save()
 
     def _save(self) -> None:
         with self._lock:
@@ -168,7 +199,10 @@ class AutonomousAgentEngine:
             tmp.replace(self.store_path)
 
     def create_session(
-        self, title: str = "New Agent Session", user_email: Optional[str] = None
+        self,
+        title: str = "New Agent Session",
+        user_email: Optional[str] = None,
+        user_name: Optional[str] = None,
     ) -> AgentSession:
         sid = f"sess_{uuid.uuid4().hex[:8]}"
         ws = (self.sandbox_root / sid).resolve()
@@ -178,6 +212,7 @@ class AutonomousAgentEngine:
             title=title,
             workspace_dir=str(ws),
             user_email=user_email,
+            user_name=user_name,
         )
         self._sessions[sid] = sess
         self._save()
@@ -210,6 +245,8 @@ class AutonomousAgentEngine:
         session_id: Optional[str],
         message: str,
         user_email: Optional[str] = None,
+        user_name: Optional[str] = None,
+        attachments: Optional[List[Dict[str, Any]]] = None,
         auto_approve_categories: Optional[Set[str]] = None,
         background: bool = False,
     ) -> AgentSession:
@@ -220,9 +257,12 @@ class AutonomousAgentEngine:
         sess = self.get_session(session_id) if session_id else None
         if sess is None:
             title = clean_msg[:56] + ("..." if len(clean_msg) > 56 else "")
-            sess = self.create_session(title=title, user_email=user_email)
-        elif user_email:
-            sess.user_email = user_email
+            sess = self.create_session(title=title, user_email=user_email, user_name=user_name)
+        else:
+            if user_email:
+                sess.user_email = user_email
+            if user_name:
+                sess.user_name = user_name
         if sess.title == "New Agent Session":
             sess.title = clean_msg[:56] + ("..." if len(clean_msg) > 56 else "")
 
@@ -237,6 +277,8 @@ class AutonomousAgentEngine:
         self.memory.append_message(sess.session_id, "user", clean_msg)
         sess.status = "running"
         sess.pending_approval = None
+        if attachments is not None:
+            sess.staged_email_attachments = list(attachments)
         self._emit(sess, "user_message", {"content": clean_msg})
         self.auditor.log(sess.session_id, {"type": "user_message", "content": clean_msg}, actor="user")
 
@@ -315,6 +357,11 @@ class AutonomousAgentEngine:
         call_args = dict(args or {})
         if tool_name in ("filesystem", "shell") and "workspace" not in call_args:
             call_args["workspace"] = workspace_rel or sess.session_id
+        if tool_name == "email":
+            if not str(call_args.get("to") or "").strip() and sess.user_email:
+                call_args["to"] = sess.user_email
+            if not call_args.get("attachments") and sess.staged_email_attachments:
+                call_args["attachments"] = list(sess.staged_email_attachments)
 
         # Check governance permission gate BEFORE execution
         self.gate.check_or_request(
@@ -344,6 +391,8 @@ class AutonomousAgentEngine:
         try:
             tool = self.registry.get(tool_name)
             result = tool.run(call_args)
+            if tool_name == "email":
+                sess.staged_email_attachments = []
             call_record["status"] = "succeeded"
             call_record["result"] = result
             call_record["duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -409,9 +458,28 @@ class AutonomousAgentEngine:
         except Exception:
             pass
 
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                if llm_settings_store.get().active_provider in ("hermes", "ollama", "auto"):
+                    if not check_ollama_status().get("running"):
+                        start_local_ollama(wait_seconds=6.0)
+            except Exception:
+                pass
+
         for step_idx in range(1, self.max_steps + 1):
-            response = self.gateway.chat(messages=loop_messages, role="planner")
-            step_json = LLMClient.extract_json(response.text)
+            response = self.gateway.chat(messages=loop_messages, role="planner", max_tokens=800)
+            try:
+                step_json = LLMClient.extract_json(response.text)
+            except (ValueError, json.JSONDecodeError):
+                plain_reply = (response.text or "").strip()
+                if not plain_reply:
+                    raise
+                if not sess.tasks:
+                    sess.tasks = [{"id": "t1", "title": "Respond to user request", "status": "done"}]
+                    self._emit(sess, "plan_updated", {"tasks": sess.tasks})
+                sess.status = "completed"
+                self._finalize_assistant_message(sess, plain_reply)
+                return
 
             thought = step_json.get("thought") or ""
             if thought:
@@ -462,7 +530,15 @@ class AutonomousAgentEngine:
                 self._finalize_assistant_message(sess, question)
                 return
 
-            summary = str(action.get("summary") or thought or "Task completed.")
+            summary = str(
+                action.get("summary")
+                or step_json.get("summary")
+                or step_json.get("response")
+                or step_json.get("answer")
+                or thought
+                or response.text.strip()
+                or "Task completed."
+            )
             sess.status = "completed"
             self._finalize_assistant_message(sess, summary)
             return
@@ -513,7 +589,9 @@ class AutonomousAgentEngine:
 
         # 3. Detect email sending intent
         has_email_addr = bool(re.search(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+", user_message))
-        if has_email_addr or any(k in g for k in ("send email", "send an email", "email me", "mail ")):
+        if has_email_addr or any(
+            k in g for k in ("send email", "send an email", "send a mail", "email me", "email to", "mail ", "send message", "good morning message")
+        ):
             self._autonomous_send_email(sess, user_message, auto_approve_categories)
             return
 
@@ -731,9 +809,14 @@ class AutonomousAgentEngine:
         user_message: str,
         auto_approve_categories: Optional[Set[str]],
     ) -> None:
-        to_addr, subject, body = parse_email_intent(user_message, default_recipient=sess.user_email)
+        to_addr, subject, body = compose_email_with_llm(
+            user_message,
+            default_recipient=sess.user_email,
+            gateway=self.gateway,
+            sender_name=sess.user_name,
+        )
         sess.tasks = [
-            {"id": "t1", "title": "Parse recipient, subject & body", "status": "done"},
+            {"id": "t1", "title": "Compose recipient, subject & natural email body", "status": "done"},
             {"id": "t2", "title": f"Send email to {to_addr or 'recipient'}", "status": "in_progress"},
         ]
         self._emit(sess, "plan_updated", {"tasks": sess.tasks})
@@ -748,7 +831,9 @@ class AutonomousAgentEngine:
         sess.status = "completed"
         self._finalize_assistant_message(
             sess,
-            f"Email status: **{res.get('status')}** via `{res.get('provider')}`.\n\n{res.get('confirmation')}",
+            f"Email status: **{res.get('status')}** via `{res.get('provider')}` to `{to_addr}`.\n\n"
+            f"**Subject:** {subject}\n\n"
+            f"```text\n{body}\n```\n\n{res.get('confirmation')}",
         )
 
     def _autonomous_web_research(
@@ -943,7 +1028,12 @@ class AutonomousAgentEngine:
             )
         self._finalize_assistant_message(sess, reply)
 
-    def approve_pending_action(self, session_id: str, approved: bool) -> AgentSession:
+    def approve_pending_action(
+        self,
+        session_id: str,
+        approved: bool,
+        updated_args: Optional[Dict[str, Any]] = None,
+    ) -> AgentSession:
         sess = self.get_session(session_id)
         if not sess:
             raise KeyError(f"Session '{session_id}' not found.")
@@ -951,11 +1041,30 @@ class AutonomousAgentEngine:
         if not pending:
             raise ValueError("This session has no pending approval request.")
 
+        exec_args = dict(pending.get("args") or {})
+        if approved and isinstance(updated_args, dict):
+            for k, v in updated_args.items():
+                if v is not None:
+                    exec_args[k] = v
+
+        if approved and pending.get("tool_name") == "email":
+            to_val = str(exec_args.get("to") or "").strip()
+            if not to_val:
+                raise ValueError("A valid recipient email address ('to') is required before sending.")
+            exec_args["to"] = validate_email_address(to_val)
+            exec_args["subject"] = str(exec_args.get("subject") or "").strip() or "Notification"
+            body_val = str(exec_args.get("body") or "")
+            if not body_val.strip():
+                raise ValueError("Email body cannot be empty.")
+            exec_args["body"] = body_val
+
         approval_id = pending["id"]
         self.gate.resolve(approval_id, approved=approved)
         sess.pending_approval = None
 
         if not approved:
+            if pending.get("tool_name") == "email":
+                sess.staged_email_attachments = []
             for t in sess.tasks:
                 if t.get("status") in ("blocked", "in_progress"):
                     t["status"] = "failed"
@@ -966,13 +1075,13 @@ class AutonomousAgentEngine:
             )
             return sess
 
-        # Re-execute the approved tool call and finish
+        # Re-execute the approved tool call (using any user-reviewed edits) and finish
         sess.status = "running"
         try:
             res = self._execute_tool(
                 sess,
                 pending["tool_name"],
-                pending["args"],
+                exec_args,
                 workspace_rel=sess.session_id,
             )
             for t in sess.tasks:
@@ -980,11 +1089,26 @@ class AutonomousAgentEngine:
                     t["status"] = "done"
             sess.status = "completed"
             self._emit(sess, "plan_updated", {"tasks": sess.tasks})
-            self._finalize_assistant_message(
-                sess,
-                f"Approved `{pending['category']}` executed successfully:\n\n"
-                f"```json\n{json.dumps(res, indent=2, default=str)}\n```",
-            )
+            if pending.get("tool_name") == "email":
+                sess.staged_email_attachments = []
+                att_list = exec_args.get("attachments") or res.get("attachments") or []
+                att_names = ", ".join(
+                    str(a.get("filename") or a.get("attachment_id") or "file") for a in att_list
+                )
+                att_line = f"\n**Attachments ({len(att_list)}):** {att_names}\n" if att_list else ""
+                self._finalize_assistant_message(
+                    sess,
+                    f"Approved email **{res.get('status')}** via `{res.get('provider')}` to `{exec_args.get('to')}`.\n\n"
+                    f"**Subject:** {exec_args.get('subject')}\n"
+                    f"{att_line}\n"
+                    f"```text\n{exec_args.get('body')}\n```\n\n{res.get('confirmation', '')}".strip(),
+                )
+            else:
+                self._finalize_assistant_message(
+                    sess,
+                    f"Approved `{pending['category']}` executed successfully:\n\n"
+                    f"```json\n{json.dumps(res, indent=2, default=str)}\n```",
+                )
         except Exception as exc:
             for t in sess.tasks:
                 if t.get("status") in ("blocked", "in_progress"):

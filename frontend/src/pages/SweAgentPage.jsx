@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   ChevronRight,
   Code,
+  Copy,
+  Download,
   ExternalLink,
   FileCode,
   GitBranch,
@@ -17,6 +19,7 @@ import {
   Sparkles,
   Terminal,
   User,
+  X,
 } from 'lucide-react'
 import api from '../lib/api'
 import {
@@ -37,6 +40,33 @@ export default function SweAgentPage() {
   const [tokenError, setTokenError] = useState('')
   const [currentUser, setCurrentUser] = useState(null)
   const [isCheckingUser, setIsCheckingUser] = useState(false)
+  const [ollamaStatus, setOllamaStatus] = useState(null)
+  const [startingOllama, setStartingOllama] = useState(false)
+
+  async function refreshOllamaStatus() {
+    try {
+      const st = await api.getOllamaStatus()
+      setOllamaStatus(st)
+    } catch {
+      /* offline */
+    }
+  }
+
+  async function handleStartOllama() {
+    setStartingOllama(true)
+    try {
+      const st = await api.startOllama()
+      setOllamaStatus(st)
+    } catch (err) {
+      setErrorMsg(sanitizeErrorMessage(err, 'Failed to start local Ollama service.'))
+    } finally {
+      setStartingOllama(false)
+    }
+  }
+
+  useEffect(() => {
+    refreshOllamaStatus()
+  }, [])
 
   useEffect(() => {
     try {
@@ -62,14 +92,17 @@ export default function SweAgentPage() {
   const [isMerging, setIsMerging] = useState(false)
 
   const terminalEndRef = useRef(null)
+  const consoleContainerRef = useRef(null)
+  const lastLogCountRef = useRef(0)
+  const lastScrolledRunIdRef = useRef(null)
 
-  // Verify GitHub token (supports either session PAT or backend GITHUB_TOKEN env var)
+  // Verify & persist GitHub token cleanly on server across reloads
   useEffect(() => {
     let mounted = true
     async function verify() {
       setIsCheckingUser(true)
       try {
-        const res = await api.checkGithubUser(githubToken)
+        const res = await api.checkGithubUser(githubToken || undefined)
         if (mounted) {
           if (res.authenticated) {
             setCurrentUser(res)
@@ -89,21 +122,39 @@ export default function SweAgentPage() {
     }
   }, [githubToken])
 
-  // Save token helper (memory-only, validated format)
-  function saveToken(tok) {
+  // Save token helper (verified and sealed on backend vault for session reloads)
+  async function saveToken(tok) {
     const check = validateGithubToken(tok)
     if (!check.valid) {
       setTokenError(check.error)
       return
     }
     setTokenError('')
-    setGithubToken(check.value)
-    setTempToken('')
-    setShowTokenModal(false)
+    setIsCheckingUser(true)
+    try {
+      const res = await api.checkGithubUser(check.value)
+      if (!res?.authenticated) {
+        setTokenError(res?.error || 'GitHub rejected this token. Check scopes and try again.')
+        return
+      }
+      setCurrentUser(res)
+      setGithubToken(check.value)
+      setTempToken('')
+      setShowTokenModal(false)
+    } catch (err) {
+      setTokenError(sanitizeErrorMessage(err, 'Failed to verify GitHub token.'))
+    } finally {
+      setIsCheckingUser(false)
+    }
   }
 
-  function clearToken() {
+  async function clearToken() {
     setTokenError('')
+    try {
+      await api.clearGithubToken()
+    } catch {
+      /* ignore */
+    }
     setGithubToken('')
     setTempToken('')
     setCurrentUser(null)
@@ -161,12 +212,21 @@ export default function SweAgentPage() {
     }
   }, [activeRunId])
 
-  // Scroll to bottom of terminal log
+  // Scroll inside console container only (never hijack outer page scroll)
   useEffect(() => {
-    if (activeTab === 'console' && terminalEndRef.current) {
-      terminalEndRef.current.scrollIntoView({ behavior: 'smooth' })
+    if (activeTab !== 'console') return
+    const el = consoleContainerRef.current
+    if (!el) return
+    const logCount = (activeRun?.logs || []).length
+    const isNewRun = lastScrolledRunIdRef.current !== activeRun?.run_id
+    const hasNewLogs = logCount > lastLogCountRef.current
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140
+    if (isNewRun || (hasNewLogs && nearBottom)) {
+      el.scrollTop = el.scrollHeight
     }
-  }, [activeRun?.logs, activeTab])
+    lastScrolledRunIdRef.current = activeRun?.run_id || null
+    lastLogCountRef.current = logCount
+  }, [activeRun?.run_id, activeRun?.logs?.length, activeTab])
 
   // Submit new resolution
   async function handleSubmit(e) {
@@ -246,6 +306,51 @@ export default function SweAgentPage() {
     }
   }
 
+  async function handleMergeToFork() {
+    if (!activeRunId) return
+    setIsMerging(true)
+    setErrorMsg('')
+    try {
+      const updated = await api.mergeSweRunToFork(activeRunId)
+      setActiveRun(updated)
+      setRuns((prev) =>
+        prev.map((r) => (r.run_id === activeRunId ? { ...r, ...updated } : r))
+      )
+    } catch (err) {
+      setErrorMsg(sanitizeErrorMessage(err, 'Failed to merge branch into your fork.'))
+    } finally {
+      setIsMerging(false)
+    }
+  }
+
+  function downloadChangedFile(fileObj) {
+    const content = String(fileObj?.content ?? '')
+    const name = String(fileObj?.path || 'fixed_file.txt').split('/').pop() || 'fixed_file.txt'
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = name
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  async function handleCancelRun() {
+    if (!activeRunId) return
+    setErrorMsg('')
+    try {
+      const updated = await api.cancelSweRun(activeRunId)
+      setActiveRun(updated)
+      setRuns((prev) =>
+        prev.map((r) => (r.run_id === activeRunId ? { ...r, ...updated } : r))
+      )
+    } catch (err) {
+      setErrorMsg(sanitizeErrorMessage(err, 'Failed to cancel SWE run.'))
+    }
+  }
+
   const isAwaitingApproval = activeRun?.status === 'awaiting_approval'
   const isRunning = activeRun?.status === 'running'
   const safeAvatarUrl = sanitizeExternalUrl(currentUser?.avatar_url, {
@@ -273,8 +378,46 @@ export default function SweAgentPage() {
           </p>
         </div>
 
-        {/* GitHub Account Badge */}
-        <div className="flex items-center gap-3">
+        {/* Ollama & GitHub Badges */}
+        <div className="flex flex-wrap items-center gap-3">
+          {ollamaStatus && (
+            <div
+              className={`flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs ${
+                ollamaStatus.running
+                  ? 'border-lime/30 bg-[#162215] text-[#d1d1ca]'
+                  : 'border-red-500/30 bg-red-950/20 text-red-200'
+              }`}
+              title={`Check in terminal: ollama list | ${(ollamaStatus.models || []).join(', ')}`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  ollamaStatus.running ? 'bg-lime' : 'bg-red-400'
+                }`}
+              />
+              <span>
+                {ollamaStatus.running
+                  ? `Ollama Ready (${(ollamaStatus.models || [])[0] || 'online'})`
+                  : 'Ollama Offline'}
+              </span>
+              {!ollamaStatus.running && (
+                <button
+                  type="button"
+                  disabled={startingOllama}
+                  onClick={handleStartOllama}
+                  className="ml-1 rounded bg-lime px-2 py-0.5 text-[11px] font-semibold text-black hover:bg-lime/90 disabled:opacity-50"
+                >
+                  {startingOllama ? 'Starting...' : 'Start'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={refreshOllamaStatus}
+                className="text-[11px] text-[#8e9087] underline hover:text-white"
+              >
+                Check
+              </button>
+            </div>
+          )}
           {currentUser ? (
             <div className="flex items-center gap-3 rounded-full border border-lime/30 bg-[#162215] px-3.5 py-1.5 text-xs">
               {safeAvatarUrl ? (
@@ -334,7 +477,7 @@ export default function SweAgentPage() {
                 <input
                   type="url"
                   maxLength={255}
-                  placeholder="https://github.com/owner/repo/issues/42"
+                  placeholder="Enter GitHub issue URL"
                   value={issueUrl}
                   onChange={(e) => setIssueUrl(e.target.value)}
                   required
@@ -511,6 +654,15 @@ export default function SweAgentPage() {
                   </div>
 
                   <div className="flex items-center gap-3">
+                    {isRunning && (
+                      <button
+                        type="button"
+                        onClick={handleCancelRun}
+                        className="flex items-center gap-1.5 rounded-xl border border-red-500/40 bg-red-950/25 px-3 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-950/45"
+                      >
+                        <X size={13} /> Cancel Run
+                      </button>
+                    )}
                     {safePrUrl && (
                       <a
                         href={safePrUrl}
@@ -704,8 +856,8 @@ export default function SweAgentPage() {
                     }`}
                   >
                     <Code size={14} />
-                    <span>Code Diff</span>
-                    {activeRun.diff && (
+                    <span>Changed &amp; Merged Files</span>
+                    {(activeRun.diff || activeRun.changed_files?.length > 0) && (
                       <span className="h-1.5 w-1.5 rounded-full bg-lime" />
                     )}
                   </button>
@@ -728,7 +880,10 @@ export default function SweAgentPage() {
 
                 {/* Tab 1: Terminal Console */}
                 {activeTab === 'console' && (
-                  <div className="h-[420px] overflow-y-auto bg-[#0d0e0c] p-4 font-mono text-xs">
+                  <div
+                    ref={consoleContainerRef}
+                    className="h-[420px] overflow-y-auto bg-[#0d0e0c] p-4 font-mono text-xs"
+                  >
                     {(activeRun.logs || []).length === 0 ? (
                       <p className="text-[#5a5c54]">Workflow initializing...</p>
                     ) : (
@@ -763,45 +918,101 @@ export default function SweAgentPage() {
                   </div>
                 )}
 
-                {/* Tab 2: Code Diff */}
+                {/* Tab 2: Changed & Merged Files + Git Diff */}
                 {activeTab === 'diff' && (
-                  <div className="h-[420px] overflow-y-auto bg-[#0d0e0c] p-4 font-mono text-xs text-[#d6d6cf]">
-                    {activeRun.diff ? (
-                      <pre className="whitespace-pre-wrap leading-relaxed">
-                        {activeRun.diff.split('\n').map((line, idx) => {
-                          let color = 'text-[#d6d6cf]'
-                          if (line.startsWith('+') && !line.startsWith('+++'))
-                            color = 'text-emerald-400 bg-emerald-950/20'
-                          else if (line.startsWith('-') && !line.startsWith('---'))
-                            color = 'text-red-400 bg-red-950/20'
-                          else if (line.startsWith('@@')) color = 'text-sky-400'
-                          return (
-                            <div key={idx} className={color}>
-                              {line}
+                  <div className="h-[460px] overflow-y-auto bg-[#0d0e0c] p-4 font-mono text-xs text-[#d6d6cf] space-y-5">
+                    {Array.isArray(activeRun.changed_files) && activeRun.changed_files.length > 0 && (
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="font-sans text-[11px] font-bold uppercase tracking-wider text-lime">
+                            Actual Modified / Merged Files ({activeRun.changed_files.length})
+                          </span>
+                          {activeRun.merge_commit_sha && (
+                            <span className="text-[10px] text-emerald-400">
+                              Merge Commit: {activeRun.merge_commit_sha.slice(0, 12)}
+                            </span>
+                          )}
+                        </div>
+                        {activeRun.changed_files.map((cf) => (
+                          <div key={cf.path} className="overflow-hidden rounded-xl border border-line bg-[#141512]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-[#181915] px-3 py-2">
+                              <div className="flex items-center gap-2">
+                                <span className="rounded bg-lime/15 px-1.5 py-0.5 text-[10px] font-bold text-lime">
+                                  {cf.status || 'M'}
+                                </span>
+                                <span className="text-xs font-semibold text-white">{cf.path}</span>
+                                <span className="text-[10px] text-[#7c7d75]">
+                                  ({cf.size_bytes ?? (cf.content || '').length} bytes)
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 font-sans">
+                                <button
+                                  type="button"
+                                  onClick={() => navigator.clipboard?.writeText(cf.content || '')}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-[#11120f] px-2 py-1 text-[10px] text-[#d6d6cf] hover:border-lime/40 hover:text-white"
+                                >
+                                  <Copy size={11} /> Copy
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => downloadChangedFile(cf)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-lime px-2.5 py-1 text-[10px] font-bold text-[#141512] hover:brightness-105"
+                                >
+                                  <Download size={11} /> Download File
+                                </button>
+                              </div>
                             </div>
-                          )
-                        })}
-                      </pre>
-                    ) : (
-                      <div className="flex h-full flex-col items-center justify-center text-[#71736b]">
-                        <FileCode size={32} className="mb-2 opacity-50" />
-                        <p>No staged changes or diff generated yet.</p>
+                            <pre className="max-h-[240px] overflow-auto p-3 text-[11px] leading-relaxed text-[#e6e6de] whitespace-pre-wrap">
+                              {cf.content}
+                            </pre>
+                          </div>
+                        ))}
                       </div>
+                    )}
+
+                    {activeRun.diff ? (
+                      <div>
+                        <p className="mb-2 font-sans text-[11px] font-bold uppercase tracking-wider text-[#9c9d96]">
+                          Git Unified Diff
+                        </p>
+                        <pre className="whitespace-pre-wrap rounded-xl border border-line bg-[#141512] p-3 leading-relaxed">
+                          {activeRun.diff.split('\n').map((line, idx) => {
+                            let color = 'text-[#d6d6cf]'
+                            if (line.startsWith('+') && !line.startsWith('+++'))
+                              color = 'text-emerald-400 bg-emerald-950/20'
+                            else if (line.startsWith('-') && !line.startsWith('---'))
+                              color = 'text-red-400 bg-red-950/20'
+                            else if (line.startsWith('@@')) color = 'text-sky-400'
+                            return (
+                              <div key={idx} className={color}>
+                                {line}
+                              </div>
+                            )
+                          })}
+                        </pre>
+                      </div>
+                    ) : (
+                      (!activeRun.changed_files || activeRun.changed_files.length === 0) && (
+                        <div className="flex h-full flex-col items-center justify-center text-[#71736b]">
+                          <FileCode size={32} className="mb-2 opacity-50" />
+                          <p>No staged changes or diff generated yet.</p>
+                        </div>
+                      )
                     )}
                   </div>
                 )}
 
                 {/* Tab 3: PR & Merge Status */}
                 {activeTab === 'pr' && (
-                  <div className="h-[420px] overflow-y-auto p-6 text-xs text-[#d6d6cf] space-y-5">
-                    {activeRun.pr_url ? (
+                  <div className="h-[460px] overflow-y-auto p-6 text-xs text-[#d6d6cf] space-y-5">
+                    {(activeRun.pr_url || activeRun.commit_sha) ? (
                       <>
-                        <div className="flex items-center justify-between rounded-xl border border-line bg-[#171815] p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-[#171815] p-4">
                           <div>
                             <span className="text-[11px] font-semibold text-[#8e9087]">
-                              Pull Request Status
+                              Pull Request &amp; Merge Status
                             </span>
-                            <div className="mt-1 flex items-center gap-2">
+                            <div className="mt-1 flex flex-wrap items-center gap-2">
                               <span
                                 className={`rounded px-2 py-0.5 text-xs font-bold uppercase ${
                                   activeRun.is_merged
@@ -809,26 +1020,53 @@ export default function SweAgentPage() {
                                     : 'bg-lime/15 text-lime'
                                 }`}
                               >
-                                {activeRun.is_merged ? 'Merged into Upstream' : 'Open / Active'}
+                                {activeRun.is_merged ? 'Merged' : 'Open / Ready'}
                               </span>
+                              {activeRun.merge_commit_sha && (
+                                <span className="font-mono text-[11px] text-emerald-300">
+                                  Merge SHA: {activeRun.merge_commit_sha.slice(0, 10)}
+                                </span>
+                              )}
                               {activeRun.merged_at && (
                                 <span className="text-[11px] text-[#8e9087]">
-                                  Merged on {new Date(activeRun.merged_at).toLocaleTimeString()}
+                                  Merged at {new Date(activeRun.merged_at).toLocaleTimeString()}
                                 </span>
                               )}
                             </div>
                           </div>
 
                           {!activeRun.is_merged && (
-                            <button
-                              onClick={handleMerge}
-                              disabled={isMerging}
-                              className="rounded-xl bg-emerald-500 px-4 py-2 font-bold text-black transition hover:brightness-105 disabled:opacity-50"
-                            >
-                              {isMerging ? 'Merging...' : 'Merge Pull Request'}
-                            </button>
+                            <div className="flex flex-wrap gap-2">
+                              {activeRun.pr_url && (
+                                <button
+                                  onClick={handleMerge}
+                                  disabled={isMerging}
+                                  className="rounded-xl bg-emerald-500 px-3.5 py-2 font-bold text-black transition hover:brightness-105 disabled:opacity-50"
+                                >
+                                  {isMerging ? 'Merging...' : 'Merge Upstream PR'}
+                                </button>
+                              )}
+                              {activeRun.fork_repo && (
+                                <button
+                                  onClick={handleMergeToFork}
+                                  disabled={isMerging}
+                                  className="rounded-xl border border-lime/40 bg-lime/10 px-3.5 py-2 font-bold text-lime transition hover:bg-lime/20 disabled:opacity-50"
+                                >
+                                  {isMerging ? 'Merging...' : 'Merge Branch to Fork'}
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
+
+                        {activeRun.commit_sha && (
+                          <div className="rounded-xl border border-line bg-[#171815] p-4">
+                            <span className="text-[11px] font-semibold text-[#8e9087]">
+                              Git Commit SHA
+                            </span>
+                            <p className="mt-1 font-mono text-xs text-[#ecece5]">{activeRun.commit_sha}</p>
+                          </div>
+                        )}
 
                         <div className="rounded-xl border border-line bg-[#171815] p-4">
                           <span className="text-[11px] font-semibold text-[#8e9087]">
@@ -897,7 +1135,7 @@ export default function SweAgentPage() {
               <h3 className="text-base font-bold text-white">Configure GitHub Token</h3>
             </div>
             <p className="mt-2 text-xs text-[#8e9087] leading-relaxed">
-              Your Personal Access Token (PAT) with <code className="text-lime">repo</code> scope allows the SWE agent to fork the repo and open Pull Requests directly under your GitHub account. It is kept in memory for this session only and never persisted to browser storage.
+              Your Personal Access Token (PAT) with <code className="text-lime">repo</code> scope allows the SWE agent to fork the repo and open Pull Requests under your GitHub account. It is sealed in the backend user vault so it stays connected across page refreshes (never stored in browser localStorage).
             </p>
 
             <div className="mt-4">
@@ -908,7 +1146,7 @@ export default function SweAgentPage() {
                 type="password"
                 autoComplete="off"
                 maxLength={255}
-                placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
+                placeholder="Enter GitHub Personal Access Token"
                 value={tempToken}
                 onChange={(e) => {
                   setTempToken(e.target.value)
@@ -923,7 +1161,7 @@ export default function SweAgentPage() {
 
             <div className="mt-6 flex justify-between gap-3">
               <div>
-                {githubToken && (
+                {(githubToken || currentUser?.saved_on_server) && (
                   <button
                     type="button"
                     onClick={clearToken}

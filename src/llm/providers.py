@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
@@ -201,9 +204,9 @@ def openai_compatible_chat(
     max_tokens: int,
     temperature: float,
     api_key: Optional[str] = None,
-    timeout: float = 120.0,
+    timeout: float = 240.0,
 ) -> str:
-    url = base_url.rstrip("/") + "/chat/completions"
+    url = base_url.rstrip("/").replace("http://localhost:", "http://127.0.0.1:") + "/chat/completions"
     payload = {
         "model": model,
         "messages": messages,
@@ -212,9 +215,9 @@ def openai_compatible_chat(
     }
     if api_key:
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
-        resp = requests.post(url, headers=headers, json=payload, timeout=(2.0, timeout))
+        resp = requests.post(url, headers=headers, json=payload, timeout=(5.0, timeout))
     else:
-        resp = requests.post(url, json=payload, timeout=(1.0, timeout))
+        resp = requests.post(url, json=payload, timeout=(3.0, timeout))
     resp.raise_for_status()
     data = resp.json()
     return data["choices"][0]["message"]["content"]
@@ -227,9 +230,9 @@ def openai_compatible_stream(
     max_tokens: int,
     temperature: float,
     api_key: Optional[str] = None,
-    timeout: float = 120.0,
+    timeout: float = 240.0,
 ) -> Iterator[str]:
-    url = base_url.rstrip("/") + "/chat/completions"
+    url = base_url.rstrip("/").replace("http://localhost:", "http://127.0.0.1:") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -261,3 +264,86 @@ def openai_compatible_stream(
                     yield content
             except Exception:
                 continue
+
+
+def _ollama_root_url(base_url: Optional[str] = None) -> str:
+    raw = (
+        base_url
+        or os.environ.get("OLLAMA_BASE_URL")
+        or llm_settings_store.get().ollama_base_url
+        or "http://127.0.0.1:11434/v1"
+    )
+    cleaned = raw.strip().replace("http://localhost:", "http://127.0.0.1:").rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3]
+    return cleaned
+
+
+def check_ollama_status(base_url: Optional[str] = None) -> Dict[str, Any]:
+    """Probes local Ollama /api/tags and returns running status + pulled model names."""
+    root = _ollama_root_url(base_url)
+    try:
+        resp = requests.get(f"{root}/api/tags", timeout=1.5)
+        resp.raise_for_status()
+        data = resp.json() if resp.text else {}
+        models = [str(m.get("name")) for m in (data.get("models") or []) if m.get("name")]
+        return {
+            "running": True,
+            "url": root,
+            "models": models,
+            "hermes_ready": any("hermes" in m.lower() for m in models),
+            "check_command": f"ollama list  (or curl {root}/api/tags)",
+        }
+    except Exception as exc:
+        return {
+            "running": False,
+            "url": root,
+            "models": [],
+            "hermes_ready": False,
+            "error": str(exc),
+            "check_command": f"ollama list  (or curl {root}/api/tags)",
+        }
+
+
+def start_local_ollama(base_url: Optional[str] = None, wait_seconds: float = 6.0) -> Dict[str, Any]:
+    """Starts local `ollama serve` detached if installed and not already running."""
+    status = check_ollama_status(base_url)
+    if status.get("running"):
+        return status
+
+    exe = shutil.which("ollama")
+    if not exe and os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        cand = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
+        if cand.exists():
+            exe = str(cand)
+    if not exe:
+        return {
+            **status,
+            "error": "Ollama executable was not found on PATH or in %LOCALAPPDATA%\\Programs\\Ollama.",
+        }
+
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        popen_kwargs["creationflags"] = detached | new_grp | no_win
+
+    try:
+        subprocess.Popen([exe, "serve"], **popen_kwargs)
+    except Exception as exc:
+        return {**status, "error": f"Failed to start Ollama: {exc}"}
+
+    deadline = time.time() + max(1.0, wait_seconds)
+    while time.time() < deadline:
+        time.sleep(0.5)
+        st = check_ollama_status(base_url)
+        if st.get("running"):
+            return st
+    return check_ollama_status(base_url)

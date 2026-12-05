@@ -64,15 +64,27 @@ class LLMClient:
 
     @staticmethod
     def extract_json(text: str) -> Dict[str, Any]:
-        """Best-effort extraction of a JSON object from model output, in
-        case it's wrapped in prose or markdown code fences."""
-        text = text.strip()
-        if text.startswith("```"):
-            text = text.strip("`")
-            if text.lower().startswith("json"):
-                text = text[4:]
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end == -1:
-            raise ValueError(f"No JSON object found in model output: {text[:200]}")
-        return json.loads(text[start : end + 1])
+        """Best-effort extraction of the first valid JSON object from model output,
+        tolerating prose before/after, markdown fences, or trailing extra JSON blocks."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("No JSON object found in empty model output.")
+
+        decoder = json.JSONDecoder(strict=False)
+        pos = 0
+        last_err: Optional[Exception] = None
+        while True:
+            start = cleaned.find("{", pos)
+            if start == -1:
+                break
+            try:
+                obj, _ = decoder.raw_decode(cleaned, start)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError as exc:
+                last_err = exc
+            pos = start + 1
+
+        if last_err is not None:
+            raise last_err
+        raise ValueError(f"No JSON object found in model output: {cleaned[:200]}")

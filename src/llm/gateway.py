@@ -22,6 +22,7 @@ import yaml
 
 from src.llm.client import LLMClient, LLMResponse, LLMUnavailableError
 from src.llm.providers import (
+    check_ollama_status,
     get_provider_api_key,
     llm_settings_store,
     openai_compatible_chat,
@@ -88,7 +89,7 @@ class ModelGateway:
         ollama_base_url: Optional[str] = None,
         vllm_base_url: Optional[str] = None,
         backend_priority: Optional[List[str]] = None,
-        request_timeout: float = 120.0,
+        request_timeout: float = 240.0,
         allow_cloud_fallback: Optional[bool] = None,
         provider: Optional[str] = None,
         settings_store: Optional[Any] = None,
@@ -275,6 +276,29 @@ class ModelGateway:
 
     # -- internals --------------------------------------------------------
 
+    def _append_installed_ollama_fallbacks(
+        self, calls: List[Tuple[str, str, bool]], exclude_hermes: bool = False
+    ) -> List[Tuple[str, str, bool]]:
+        """Adds locally pulled Ollama models as runtime fallbacks outside pytest."""
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return calls
+        st = check_ollama_status(self.ollama_base_url)
+        if not st.get("running"):
+            return calls
+        seen = {(b, OLLAMA_TAGS.get(m, m)) for b, m, _ in calls}
+        # Prefer lighter models (e.g. 1b/3b) first when falling back after a heavier model fails
+        installed = sorted(
+            st.get("models") or [],
+            key=lambda name: (0 if any(sz in name.lower() for sz in ("1b", "3b", "mini", "nano")) else 1, name),
+        )
+        for inst in installed:
+            if exclude_hermes and "hermes" in inst.lower():
+                continue
+            if ("ollama", inst) not in seen and ("hermes", inst) not in seen:
+                calls.append(("ollama", inst, True))
+                seen.add(("ollama", inst))
+        return calls
+
     def _candidate_calls(self, role: Role) -> List[Tuple[str, str, bool]]:
         active = self._active_provider()
         cfg = self.settings_store.get()
@@ -282,7 +306,11 @@ class ModelGateway:
 
         if active == "hermes":
             hermes_model = custom_model or os.environ.get("HERMES_MODEL") or cfg.hermes_model or "hermes3:8b"
-            return [("hermes", hermes_model, False)]
+            calls = [("hermes", hermes_model, False)]
+            hermes_base = (os.environ.get("HERMES_BASE_URL") or cfg.hermes_base_url or "").strip()
+            if not hermes_base:
+                self._append_installed_ollama_fallbacks(calls)
+            return calls
         if active == "ollama":
             route = self.routes.get(role) or DEFAULT_ROUTES.get(role) or DEFAULT_ROUTES["planner"]
             m = custom_model or route.get("model") or "hermes3-8b"
@@ -290,6 +318,7 @@ class ModelGateway:
             calls = [("ollama", m, False)]
             if fb and not custom_model:
                 calls.append(("ollama", fb, True))
+            self._append_installed_ollama_fallbacks(calls, exclude_hermes=(role == "coder"))
             return calls
         if active == "vllm":
             route = self.routes.get(role) or DEFAULT_ROUTES.get(role) or DEFAULT_ROUTES["planner"]
@@ -316,6 +345,15 @@ class ModelGateway:
         for backend in self.backend_priority:
             if backend in ("ollama", "vllm") and fallback:
                 calls.append((backend, fallback, True))
+        if (
+            role != "coder"
+            and "ollama" in self.backend_priority
+            and ("ollama", "hermes3-8b", False) not in calls
+            and ("ollama", "hermes3-8b", True) not in calls
+        ):
+            calls.append(("ollama", "hermes3-8b", True))
+        if "ollama" in self.backend_priority:
+            self._append_installed_ollama_fallbacks(calls, exclude_hermes=(role == "coder"))
         if "openai_compatible" in self.backend_priority and get_provider_api_key("openai_compatible"):
             calls.append(("openai_compatible", os.environ.get("OPENAI_MODEL", cfg.openai_model), True))
         if "anthropic" in self.backend_priority and self.allow_cloud_fallback:

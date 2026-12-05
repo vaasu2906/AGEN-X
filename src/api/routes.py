@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import secrets
 import sqlite3
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import requests
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 from src.agents.autonomous import autonomous_engine
@@ -21,7 +24,9 @@ from src.agents.specialized.dots_railway import dots_railway_manager, search_sta
 from src.agents.specialized.swe_agent import swe_manager
 from src.api.auth import (
     CSRF_COOKIE_NAME,
+    OAUTH_STATE_COOKIE_NAME,
     SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
     user_manager,
 )
 from src.governance.approval_gate import (
@@ -30,9 +35,10 @@ from src.governance.approval_gate import (
     approval_gate,
 )
 from src.llm.gateway import ModelGateway
-from src.llm.providers import llm_settings_store
+from src.llm.providers import check_ollama_status, llm_settings_store, start_local_ollama
 from src.mcp.client import MCPError, mcp_manager
 from src.mcp.server import create_mcp_server
+from src.observability.activity_tracker import activity_store
 from src.observability.audit_logger import audit_logger
 from src.orchestrator.engine import WorkflowEngine
 from src.orchestrator.graph import TaskGraph
@@ -41,9 +47,12 @@ from src.rag.pipeline import rag_pipeline
 from src.tools.connectors.crm_connector import DEFAULT_STORE_PATH as CRM_PATH
 from src.tools.connectors.db_connector import DEFAULT_DB_PATH
 from src.tools.connectors.mail_connector import (
+    DEFAULT_ATTACHMENTS_DIR,
     DEFAULT_OUTBOX_PATH,
     EmailDeliveryError,
     MailConnector,
+    _SAFE_ATTACHMENT_ID,
+    save_uploaded_attachment,
     validate_email_address,
 )
 from src.tools.connectors.sheets_connector import DEFAULT_WORKBOOK_PATH
@@ -63,12 +72,23 @@ mcp_server = create_mcp_server()
 class RunRequest(BaseModel):
     goal: str
     recipient_email: Optional[str] = None
+    require_email_approval: bool = False
+    attachments: Optional[List[Dict[str, Any]]] = None
+
+
+class RunEmailApprovalRequest(BaseModel):
+    approved: bool
+    to: Optional[str] = None
+    subject: Optional[str] = None
+    body: Optional[str] = None
+    attachments: Optional[List[Dict[str, Any]]] = None
 
 
 class EmailSendRequest(BaseModel):
     to: str
     subject: str = "Notification from AGEN-X"
     body: str = ""
+    attachments: Optional[List[Dict[str, Any]]] = None
 
 
 class AutomationRequest(BaseModel):
@@ -92,6 +112,20 @@ class SweResolveRequest(BaseModel):
 
 class SweUserCheckRequest(BaseModel):
     github_token: Optional[str] = None
+    save: bool = True
+
+
+class AdminUserCreateRequest(BaseModel):
+    name: Optional[str] = None
+    email: str
+    password: str
+    role: str = "operator"
+
+
+class AdminUserUpdateRequest(BaseModel):
+    role: Optional[str] = None
+    name: Optional[str] = None
+    password: Optional[str] = None
 
 
 class SweApproveRequest(BaseModel):
@@ -122,6 +156,15 @@ def _current_session_user(request: Request) -> Optional[Dict[str, Any]]:
     return user_manager.verify_session_token(token)
 
 
+def _require_admin_user(request: Request) -> Dict[str, Any]:
+    user = _current_session_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    if str(user.get("role") or "").lower() != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    return user
+
+
 def _set_auth_cookies(response: Response, user: Dict[str, Any]) -> None:
     session_token = user_manager.create_session_token(user)
     csrf_token = secrets.token_hex(24)
@@ -130,12 +173,16 @@ def _set_auth_cookies(response: Response, user: Dict[str, Any]) -> None:
         value=session_token,
         httponly=True,
         samesite="lax",
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
     )
     response.set_cookie(
         key=CSRF_COOKIE_NAME,
         value=csrf_token,
         httponly=False,
         samesite="lax",
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
     )
 
 
@@ -158,6 +205,15 @@ def _email_delivery_summary(graph: TaskGraph) -> Optional[Dict[str, Any]]:
     if not email_tasks:
         return None
     last = email_tasks[-1]
+    if last.status.value == "ready":
+        args = last.tool_args or {}
+        return {
+            "status": "awaiting_approval",
+            "to": args.get("to"),
+            "subject": args.get("subject"),
+            "body": args.get("body"),
+            "message": "Email draft is ready and awaiting user approval before sending.",
+        }
     if last.status.value == "succeeded" and isinstance(last.result, dict):
         return {
             "status": last.result.get("status", "sent"),
@@ -179,6 +235,8 @@ def _state_payload(state) -> Dict[str, Any]:
         "created_at": state.created_at.isoformat(),
         "replan_attempts": state.replan_attempts,
         "log": state.log,
+        "awaiting_approval": bool(getattr(state, "awaiting_approval", False)),
+        "pending_approval": getattr(state, "pending_approval", None),
         "verification": {
             "passed": state.verification.passed,
             "issues": state.verification.issues,
@@ -205,30 +263,143 @@ def create_run(req: RunRequest, request: Request) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="goal must not be empty.")
 
     context: Dict[str, Any] = {}
+    session_user = _current_session_user(request)
+    if session_user and session_user.get("name"):
+        context["user_name"] = session_user["name"]
+
     if req.recipient_email and req.recipient_email.strip():
         try:
             context["recipient_email"] = validate_email_address(req.recipient_email)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    else:
-        session_user = _current_session_user(request)
-        if session_user and session_user.get("email"):
-            context["user_email"] = session_user["email"]
+    elif session_user and session_user.get("email"):
+        context["user_email"] = session_user["email"]
+
+    if req.attachments:
+        context["attachments"] = req.attachments
 
     try:
-        state = engine.run(req.goal.strip(), context=context or None)
+        state = engine.run(
+            req.goal.strip(),
+            context=context or None,
+            pause_on_email=req.require_email_approval,
+        )
     except Exception as e:
+        activity_store.record(
+            session_user,
+            action="workflow_run",
+            summary=f"Workflow failed: {req.goal.strip()[:120]}",
+            status="failed",
+            details={"error": str(e)},
+        )
         raise HTTPException(status_code=500, detail=f"Run failed: {e}") from e
+
+    act_status = "awaiting_approval" if state.awaiting_approval else ("completed" if state.verification.passed else "failed")
+    activity_store.record(
+        session_user,
+        action="workflow_run",
+        summary=f"Executed workflow: {req.goal.strip()[:120]}",
+        status=act_status,
+        details={"run_id": state.run_id, "awaiting_approval": state.awaiting_approval},
+    )
     return _state_payload(state)
 
 
+@router.post("/runs/{run_id}/approve_email")
+def approve_run_email(run_id: str, req: RunEmailApprovalRequest, request: Request) -> Dict[str, Any]:
+    """Approve (with optional draft edits) or reject a pending email step in a workflow run."""
+    session_user = _current_session_user(request)
+    try:
+        state = engine.approve_email_and_resume(
+            run_id=run_id,
+            approved=req.approved,
+            to=req.to,
+            subject=req.subject,
+            body=req.body,
+            attachments=req.attachments,
+        )
+        activity_store.record(
+            session_user,
+            action="email_approved" if req.approved else "email_rejected",
+            summary=(
+                f"Approved & sent email to {req.to or 'recipient'} (Subject: {req.subject or 'Email'})"
+                if req.approved
+                else f"Rejected email draft for run {run_id}"
+            ),
+            status="completed" if (req.approved and state.verification.passed) else "rejected",
+            details={"run_id": run_id, "to": req.to},
+        )
+        return _state_payload(state)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except EmailDeliveryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+class EmailAttachmentUploadRequest(BaseModel):
+    filename: str
+    content_type: Optional[str] = None
+    content_base64: str
+
+
+@router.post("/email/attachments")
+def upload_email_attachment(req: EmailAttachmentUploadRequest) -> Dict[str, Any]:
+    """Upload and stage any file or image (base64) for email attachment."""
+    try:
+        raw_b64 = req.content_base64 or ""
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        raw = base64.b64decode(raw_b64, validate=True)
+        meta = save_uploaded_attachment(
+            filename=req.filename or "attachment.bin",
+            data=raw,
+            content_type=req.content_type,
+        )
+        return {"ok": True, **meta}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/email/attachments/{att_id}")
+def delete_email_attachment(att_id: str) -> Dict[str, Any]:
+    """Remove a previously staged email attachment."""
+    if not _SAFE_ATTACHMENT_ID.match(att_id):
+        raise HTTPException(status_code=400, detail="Invalid attachment ID.")
+    meta_path = DEFAULT_ATTACHMENTS_DIR / f"{att_id}.meta.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            blob = DEFAULT_ATTACHMENTS_DIR / str(meta.get("blob_name") or "")
+            if blob.exists():
+                blob.unlink()
+        except Exception:
+            pass
+        meta_path.unlink(missing_ok=True)
+    return {"ok": True, "deleted": att_id}
+
+
 @router.post("/email/send")
-def send_email_direct(req: EmailSendRequest) -> Dict[str, Any]:
+def send_email_direct(req: EmailSendRequest, request: Request) -> Dict[str, Any]:
     """Direct validated email endpoint returning explicit delivery or failure status."""
+    session_user = _current_session_user(request)
     mail_tool = MailConnector()
     try:
         result = mail_tool.run(
-            {"to": req.to, "subject": req.subject, "body": req.body}
+            {
+                "to": req.to,
+                "subject": req.subject,
+                "body": req.body,
+                "attachments": req.attachments or [],
+            }
+        )
+        activity_store.record(
+            session_user,
+            action="email_sent",
+            summary=f"Sent email to {req.to} (Subject: {req.subject})",
+            status="completed",
+            details={"to": req.to, "attachments_count": len(req.attachments or [])},
         )
         return {"ok": True, **result}
     except ValueError as exc:
@@ -286,11 +457,13 @@ class AgentSessionCreateRequest(BaseModel):
 class AgentMessageRequest(BaseModel):
     message: str
     auto_approve_categories: Optional[List[str]] = None
+    attachments: Optional[List[Dict[str, Any]]] = None
     background: bool = True
 
 
 class AgentApprovalRequest(BaseModel):
     approved: bool
+    updated_args: Optional[Dict[str, Any]] = None
 
 
 class LLMSettingsUpdateRequest(BaseModel):
@@ -328,6 +501,14 @@ def agent_create_session(req: AgentSessionCreateRequest, request: Request) -> Di
     sess = autonomous_engine.create_session(
         title=req.title or "New Agent Session",
         user_email=(user or {}).get("email"),
+        user_name=(user or {}).get("name"),
+    )
+    activity_store.record(
+        user,
+        action="agent_session_created",
+        summary=f"Started agent session '{sess.title}'",
+        status="info",
+        details={"session_id": sess.session_id},
     )
     return sess.to_dict()
 
@@ -350,10 +531,19 @@ def agent_send_message(
             session_id=session_id,
             message=req.message,
             user_email=(user or {}).get("email"),
+            user_name=(user or {}).get("name"),
+            attachments=req.attachments,
             auto_approve_categories=set(req.auto_approve_categories)
             if req.auto_approve_categories
             else None,
             background=req.background,
+        )
+        activity_store.record(
+            user,
+            action="agent_message",
+            summary=f"Agent message: {req.message.strip()[:120]}",
+            status=sess.status,
+            details={"session_id": sess.session_id},
         )
         return sess.to_dict()
     except ValueError as exc:
@@ -361,9 +551,23 @@ def agent_send_message(
 
 
 @router.post("/agent/sessions/{session_id}/approve")
-def agent_approve_action(session_id: str, req: AgentApprovalRequest) -> Dict[str, Any]:
+def agent_approve_action(
+    session_id: str, req: AgentApprovalRequest, request: Request
+) -> Dict[str, Any]:
+    user = _current_session_user(request)
     try:
-        sess = autonomous_engine.approve_pending_action(session_id, approved=req.approved)
+        sess = autonomous_engine.approve_pending_action(
+            session_id,
+            approved=req.approved,
+            updated_args=req.updated_args,
+        )
+        activity_store.record(
+            user,
+            action="agent_approval",
+            summary=f"{'Approved' if req.approved else 'Rejected'} agent action in {session_id}",
+            status="completed" if req.approved else "rejected",
+            details={"session_id": session_id},
+        )
         return sess.to_dict()
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -434,6 +638,16 @@ def test_llm_connection() -> Dict[str, Any]:
         return {"connected": False, "error": str(exc)}
 
 
+@router.get("/settings/ollama/status")
+def get_ollama_status() -> Dict[str, Any]:
+    return check_ollama_status()
+
+
+@router.post("/settings/ollama/start")
+def start_ollama_service() -> Dict[str, Any]:
+    return start_local_ollama()
+
+
 @router.get("/audit")
 def get_audit_log(run_id: Optional[str] = Query(default=None), limit: int = Query(default=100)) -> Dict[str, Any]:
     return {
@@ -464,6 +678,12 @@ def auth_login(req: LoginRequest, response: Response) -> Dict[str, Any]:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     _set_auth_cookies(response, user)
+    activity_store.record(
+        user,
+        action="login",
+        summary=f"{user['name']} signed in via email/password",
+        status="completed",
+    )
     return {"user": user, "authenticated": True}
 
 
@@ -475,47 +695,324 @@ def auth_signup(req: SignupRequest, response: Response) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     _set_auth_cookies(response, user)
+    activity_store.record(
+        user,
+        action="signup",
+        summary=f"New account registered for {user['email']} ({user['role']})",
+        status="completed",
+    )
     return {"user": user, "authenticated": True}
 
 
 @router.post("/auth/logout")
-def auth_logout(response: Response) -> Dict[str, Any]:
-    response.delete_cookie(SESSION_COOKIE_NAME)
-    response.delete_cookie(CSRF_COOKIE_NAME)
+def auth_logout(request: Request, response: Response) -> Dict[str, Any]:
+    user = _current_session_user(request)
+    if user:
+        activity_store.record(
+            user,
+            action="logout",
+            summary=f"{user['name']} signed out",
+            status="info",
+        )
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/")
     return {"authenticated": False, "message": "Logged out successfully."}
+
+
+def _google_oauth_config(request: Request) -> Dict[str, Any]:
+    client_id = (os.environ.get("GOOGLE_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("GOOGLE_CLIENT_SECRET") or "").strip()
+    configured_redirect = (os.environ.get("GOOGLE_REDIRECT_URI") or "").strip()
+    if configured_redirect:
+        redirect_uri = configured_redirect
+    else:
+        base = str(request.base_url).rstrip("/")
+        redirect_uri = f"{base}/api/auth/google/callback"
+    return {
+        "configured": bool(client_id and client_secret),
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+    }
+
+
+@router.get("/auth/google/status")
+def google_oauth_status(request: Request) -> Dict[str, Any]:
+    cfg = _google_oauth_config(request)
+    return {
+        "configured": cfg["configured"],
+        "redirect_uri": cfg["redirect_uri"],
+    }
+
+
+@router.get("/auth/google/start")
+def google_oauth_start(request: Request) -> Response:
+    cfg = _google_oauth_config(request)
+    if not cfg["configured"]:
+        return RedirectResponse(url="/login?google_error=not_configured", status_code=302)
+
+    state = secrets.token_urlsafe(24)
+    params = urllib.parse.urlencode(
+        {
+            "client_id": cfg["client_id"],
+            "redirect_uri": cfg["redirect_uri"],
+            "response_type": "code",
+            "scope": "openid email profile",
+            "state": state,
+            "access_type": "online",
+            "prompt": "select_account",
+        }
+    )
+    resp = RedirectResponse(
+        url=f"https://accounts.google.com/o/oauth2/v2/auth?{params}",
+        status_code=302,
+    )
+    resp.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=state,
+        httponly=True,
+        samesite="lax",
+        max_age=600,
+        path="/",
+    )
+    return resp
+
+
+@router.get("/auth/google/callback")
+def google_oauth_callback(
+    request: Request,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+) -> Response:
+    if error:
+        return RedirectResponse(
+            url=f"/login?google_error={urllib.parse.quote(error)}", status_code=302
+        )
+
+    expected_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+    if not state or not expected_state or not secrets.compare_digest(state, expected_state):
+        return RedirectResponse(url="/login?google_error=invalid_state", status_code=302)
+
+    cfg = _google_oauth_config(request)
+    if not cfg["configured"] or not code:
+        return RedirectResponse(url="/login?google_error=missing_code", status_code=302)
+
+    try:
+        token_resp = requests.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "redirect_uri": cfg["redirect_uri"],
+                "grant_type": "authorization_code",
+            },
+            timeout=15.0,
+        )
+        token_resp.raise_for_status()
+        access_token = token_resp.json().get("access_token")
+        if not access_token:
+            return RedirectResponse(url="/login?google_error=token_exchange_failed", status_code=302)
+
+        userinfo_resp = requests.get(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=15.0,
+        )
+        userinfo_resp.raise_for_status()
+        profile = userinfo_resp.json()
+        email = profile.get("email")
+        if not email or profile.get("email_verified") is False:
+            return RedirectResponse(url="/login?google_error=unverified_email", status_code=302)
+
+        user = user_manager.oauth_login(profile.get("name"), email, provider="google")
+    except Exception:
+        return RedirectResponse(url="/login?google_error=oauth_failed", status_code=302)
+
+    activity_store.record(
+        user,
+        action="google_login",
+        summary=f"{user['name']} signed in with Google",
+        status="completed",
+    )
+    redirect_resp = RedirectResponse(url="/", status_code=302)
+    redirect_resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/")
+    _set_auth_cookies(redirect_resp, user)
+    return redirect_resp
+
+
+# ---------------------------------------------------------------------
+# Admin Users & Live Activity Panel Endpoints
+# ---------------------------------------------------------------------
+
+@router.get("/admin/users")
+def admin_list_users_with_activity(request: Request) -> Dict[str, Any]:
+    _require_admin_user(request)
+    registered = user_manager.list_users()
+    users = activity_store.summarize_users(registered)
+    return {"users": users, "total_users": len(users)}
+
+
+@router.post("/admin/users")
+def admin_create_user(req: AdminUserCreateRequest, request: Request) -> Dict[str, Any]:
+    admin = _require_admin_user(request)
+    try:
+        user = user_manager.signup(req.name, req.email, req.password)
+        if req.role and req.role.strip().lower() != user.get("role"):
+            user = user_manager.update_user(user["email"], role=req.role)
+        activity_store.record(
+            admin,
+            action="admin_user_created",
+            summary=f"Admin created user {user['email']} ({user['role']})",
+            status="completed",
+        )
+        return {"ok": True, "user": user}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.patch("/admin/users/{target_email}")
+def admin_update_user(
+    target_email: str, req: AdminUserUpdateRequest, request: Request
+) -> Dict[str, Any]:
+    admin = _require_admin_user(request)
+    try:
+        user = user_manager.update_user(
+            target_email, role=req.role, name=req.name, password=req.password
+        )
+        activity_store.record(
+            admin,
+            action="admin_user_updated",
+            summary=f"Updated user {user['email']} (role={user['role']})",
+            status="completed",
+        )
+        return {"ok": True, "user": user}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/admin/users/{target_email}")
+def admin_delete_user(target_email: str, request: Request) -> Dict[str, Any]:
+    admin = _require_admin_user(request)
+    if target_email.strip().lower() == str(admin.get("email") or "").lower():
+        raise HTTPException(status_code=400, detail="You cannot delete your own active admin account.")
+    try:
+        user_manager.delete_user(target_email)
+        activity_store.record(
+            admin,
+            action="admin_user_deleted",
+            summary=f"Removed user {target_email}",
+            status="completed",
+        )
+        return {"ok": True, "deleted": target_email}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/admin/activity")
+def admin_list_user_activity(
+    request: Request,
+    email: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> Dict[str, Any]:
+    _require_admin_user(request)
+    events = activity_store.list_events(user_email=email, limit=limit)
+    return {"events": events, "total": len(events)}
 
 
 # ---------------------------------------------------------------------
 # Autonomous SWE Agent Endpoints
 # ---------------------------------------------------------------------
 
+def _resolve_user_github_token(
+    request: Request, explicit_token: Optional[str] = None
+) -> Optional[str]:
+    clean = (explicit_token or "").strip()
+    if clean:
+        return clean
+    session_user = _current_session_user(request)
+    if session_user and session_user.get("email"):
+        saved = user_manager.get_github_token(session_user["email"])
+        if saved:
+            return saved
+    return None
+
+
 @router.get("/swe/user")
-def swe_check_user_get(x_github_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-    return swe_manager.check_github_user(x_github_token)
+def swe_check_user_get(
+    request: Request,
+    x_github_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    session_user = _current_session_user(request)
+    saved_tok = (
+        user_manager.get_github_token(session_user["email"])
+        if session_user and session_user.get("email")
+        else None
+    )
+    tok = (x_github_token or "").strip() or saved_tok
+    info = swe_manager.check_github_user(tok)
+    info["saved_on_server"] = bool(saved_tok and info.get("authenticated"))
+    return info
 
 
 @router.post("/swe/user")
 def swe_check_user_post(
     req: SweUserCheckRequest,
+    request: Request,
     x_github_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
-    return swe_manager.check_github_user(req.github_token or x_github_token)
+    session_user = _current_session_user(request)
+    tok = (req.github_token or x_github_token or "").strip()
+    if not tok and session_user and session_user.get("email"):
+        tok = user_manager.get_github_token(session_user["email"]) or ""
+    info = swe_manager.check_github_user(tok or None)
+    saved_on_server = False
+    if info.get("authenticated") and tok and req.save and session_user and session_user.get("email"):
+        user_manager.save_github_token(session_user["email"], tok)
+        saved_on_server = True
+    elif session_user and session_user.get("email"):
+        saved_on_server = bool(user_manager.get_github_token(session_user["email"]) and info.get("authenticated"))
+    info["saved_on_server"] = saved_on_server
+    return info
+
+
+@router.delete("/swe/user/token")
+def swe_clear_user_token(request: Request) -> Dict[str, Any]:
+    session_user = _current_session_user(request)
+    if session_user and session_user.get("email"):
+        user_manager.clear_github_token(session_user["email"])
+    return {"ok": True, "authenticated": False, "saved_on_server": False}
 
 
 @router.post("/swe/resolve")
 def swe_resolve(
     req: SweResolveRequest,
+    request: Request,
     x_github_token: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
+    session_user = _current_session_user(request)
+    token = _resolve_user_github_token(request, req.github_token or x_github_token)
     try:
         run = swe_manager.start_resolution(
             issue_url=req.issue_url,
-            github_token=req.github_token or x_github_token,
+            github_token=token,
             base_branch=req.base_branch,
             run_tests=req.run_tests,
             auto_pr=req.auto_pr,
             require_approval=req.require_approval,
             background=req.background,
+        )
+        activity_store.record(
+            session_user,
+            action="swe_task",
+            summary=f"Started SWE issue resolution: {req.issue_url}",
+            status=run.status,
+            details={"run_id": run.run_id},
         )
         return run.to_dict()
     except Exception as e:
@@ -536,9 +1033,10 @@ def swe_get_run(run_id: str) -> Dict[str, Any]:
 
 
 @router.post("/swe/runs/{run_id}/approve")
-def swe_approve(run_id: str, req: SweApproveRequest) -> Dict[str, Any]:
+def swe_approve(run_id: str, req: SweApproveRequest, request: Request) -> Dict[str, Any]:
+    token = _resolve_user_github_token(request)
     try:
-        run = swe_manager.approve_run(run_id, auto_merge=req.auto_merge)
+        run = swe_manager.approve_run(run_id, auto_merge=req.auto_merge, github_token=token)
         return run.to_dict()
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -557,15 +1055,55 @@ def swe_reject(run_id: str, req: SweRejectRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
-@router.post("/swe/runs/{run_id}/merge")
-def swe_merge_pr(run_id: str) -> Dict[str, Any]:
+@router.post("/swe/runs/{run_id}/cancel")
+def swe_cancel(run_id: str) -> Dict[str, Any]:
     try:
-        run = swe_manager.merge_pr(run_id)
+        run = swe_manager.cancel_run(run_id)
         return run.to_dict()
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.post("/swe/runs/{run_id}/merge")
+def swe_merge_pr(run_id: str, request: Request) -> Dict[str, Any]:
+    token = _resolve_user_github_token(request)
+    try:
+        run = swe_manager.merge_pr(run_id, github_token=token)
+        return run.to_dict()
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.post("/swe/runs/{run_id}/merge-fork")
+def swe_merge_to_fork(run_id: str, request: Request) -> Dict[str, Any]:
+    token = _resolve_user_github_token(request)
+    try:
+        run = swe_manager.merge_to_fork(run_id, github_token=token)
+        return run.to_dict()
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@router.get("/swe/runs/{run_id}/files")
+def swe_get_changed_file(
+    run_id: str,
+    path: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    run = swe_manager.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"SWE run '{run_id}' not found.")
+    if path:
+        try:
+            return swe_manager.get_changed_file(run_id, path)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+    return {"run_id": run_id, "changed_files": run.changed_files}
 
 
 # ---------------------------------------------------------------------

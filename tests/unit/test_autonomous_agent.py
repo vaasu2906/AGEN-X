@@ -7,12 +7,16 @@ from fastapi.testclient import TestClient
 from src.agents.autonomous import AutonomousAgentEngine
 from src.api.main import app
 from src.governance.approval_gate import ApprovalGate
+from src.llm.client import LLMUnavailableError
 from src.llm.providers import LLMSettingsStore
 from src.memory.session_memory import SessionMemory
 from src.observability.audit_logger import AuditLogger
 
 
 def _make_engine(tmp_path: Path, gateway=None) -> AutonomousAgentEngine:
+    if gateway is None:
+        gateway = Mock()
+        gateway.chat.side_effect = LLMUnavailableError("offline unit-test gateway")
     return AutonomousAgentEngine(
         store_path=tmp_path / "sessions.json",
         sandbox_root=tmp_path / "sandboxes",
@@ -159,3 +163,35 @@ class TestAutonomousAndSettingsAPI:
         assert audit_resp.status_code == 200
         assert audit_resp.json()["integrity_ok"] is True
         assert len(audit_resp.json()["entries"]) > 0
+
+    def test_llm_loop_returns_plain_markdown_or_cpp_code_without_crashing(self, tmp_path):
+        mock_gw = Mock()
+        mock_gw.chat.return_value = Mock(
+            text=(
+                "Here is 2D DP in C++:\n```cpp\n"
+                "#include <vector>\nusing namespace std;\n"
+                "int solve(int n, int m) {\n    vector<vector<int>> dp(n, vector<int>(m, 0));\n    return dp[n-1][m-1];\n}\n```"
+            )
+        )
+        engine = _make_engine(tmp_path, gateway=mock_gw)
+        sess = engine.run_message(
+            session_id=None,
+            message="write me the code for 2d dp in cpp",
+            background=False,
+        )
+        assert sess.status == "completed"
+        assert "vector<vector<int>> dp" in sess.messages[-1]["content"]
+
+    def test_orphaned_running_session_recovers_on_load(self, tmp_path):
+        import json as _json
+        from src.agents.autonomous import AgentSession
+
+        store = tmp_path / "sessions.json"
+        orphan = AgentSession(session_id="sess_orphan1", title="Stuck", status="running")
+        store.write_text(_json.dumps([orphan.to_dict()]), encoding="utf-8")
+
+        reloaded = _make_engine(tmp_path)
+        sess = reloaded.get_session("sess_orphan1")
+        assert sess is not None
+        assert sess.status == "failed"
+        assert any("server restart" in (m.get("content") or "") for m in sess.messages)

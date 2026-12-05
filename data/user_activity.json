@@ -1,0 +1,1271 @@
+[
+  {
+    "id": "act_91fa0ec42a",
+    "timestamp": "2026-12-04T11:11:28.116995+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alpha@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_a5ba9af18f",
+    "timestamp": "2026-12-04T11:11:28.129013+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "logout",
+    "summary": "User Alpha signed out",
+    "status": "info",
+    "details": {}
+  },
+  {
+    "id": "act_966b831ab7",
+    "timestamp": "2026-12-04T11:11:28.220153+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "User Alpha signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_980a566a5e",
+    "timestamp": "2026-12-04T11:11:49.843348+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_ad9e3100"
+    }
+  },
+  {
+    "id": "act_7b451d90a5",
+    "timestamp": "2026-12-04T11:11:56.231413+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_ad9e3100"
+    }
+  },
+  {
+    "id": "act_a1f7c156ce",
+    "timestamp": "2026-12-04T11:11:56.482962+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alice.tester@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_7658c5e694",
+    "timestamp": "2026-12-04T11:12:04.651896+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me an email summary",
+    "status": "completed",
+    "details": {
+      "run_id": "f7a29ee44504",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_0f658b5433",
+    "timestamp": "2026-12-04T11:12:08.803290+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me a weekly status update email",
+    "status": "completed",
+    "details": {
+      "run_id": "e147aca40fc1",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_3895814a02",
+    "timestamp": "2026-12-04T11:13:49.101663+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write good morning message",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "8bf5d3a45210",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_4eb8a4c9e5",
+    "timestamp": "2026-12-04T11:13:49.149787+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to friend@example.com (Subject: API Reviewed Morning Greeting)",
+    "status": "completed",
+    "details": {
+      "run_id": "8bf5d3a45210",
+      "to": "friend@example.com"
+    }
+  },
+  {
+    "id": "act_237d1293f2",
+    "timestamp": "2026-12-04T11:18:11.846542+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alpha@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_d9e7a18054",
+    "timestamp": "2026-12-04T11:18:11.870549+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "logout",
+    "summary": "User Alpha signed out",
+    "status": "info",
+    "details": {}
+  },
+  {
+    "id": "act_17be56c4bd",
+    "timestamp": "2026-12-04T11:18:11.976824+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "User Alpha signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_c87d2063d5",
+    "timestamp": "2026-12-04T11:18:33.558602+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_912034d2"
+    }
+  },
+  {
+    "id": "act_a4f8bef20e",
+    "timestamp": "2026-12-04T11:18:39.624049+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_912034d2"
+    }
+  },
+  {
+    "id": "act_236849ec61",
+    "timestamp": "2026-12-04T11:18:39.754686+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alice.tester@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_8fb57a86b2",
+    "timestamp": "2026-12-04T11:18:47.930957+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me an email summary",
+    "status": "completed",
+    "details": {
+      "run_id": "4465035835c7",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_4db81b4eea",
+    "timestamp": "2026-12-04T11:18:52.096962+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me a weekly status update email",
+    "status": "completed",
+    "details": {
+      "run_id": "ae9e20dee2e0",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_46437fd651",
+    "timestamp": "2026-12-04T11:20:13.689803+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write good morning message",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "3dde209e9ec7",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_f3a4aae6ad",
+    "timestamp": "2026-12-04T11:20:13.738691+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to friend@example.com (Subject: API Reviewed Morning Greeting)",
+    "status": "completed",
+    "details": {
+      "run_id": "3dde209e9ec7",
+      "to": "friend@example.com"
+    }
+  },
+  {
+    "id": "act_97ec7fe784",
+    "timestamp": "2026-12-04T11:31:28.680991+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write an email to review the resume",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "a2b901ae75ef",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_df3cc2e3a2",
+    "timestamp": "2026-12-04T11:32:33.933704+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "email_rejected",
+    "summary": "Rejected email draft for run a2b901ae75ef",
+    "status": "rejected",
+    "details": {
+      "run_id": "a2b901ae75ef",
+      "to": null
+    }
+  },
+  {
+    "id": "act_e5c1962600",
+    "timestamp": "2026-12-04T11:35:21.210903+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write good morning message",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "9c88563dc211",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_fd9b2f8deb",
+    "timestamp": "2026-12-04T11:35:25.311122+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to friend@example.com (Subject: API Reviewed Morning Greeting)",
+    "status": "completed",
+    "details": {
+      "run_id": "9c88563dc211",
+      "to": "friend@example.com"
+    }
+  },
+  {
+    "id": "act_b1480dd6e9",
+    "timestamp": "2026-12-04T11:35:40.534973+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alpha@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_0c6287f5f3",
+    "timestamp": "2026-12-04T11:35:40.547990+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "logout",
+    "summary": "User Alpha signed out",
+    "status": "info",
+    "details": {}
+  },
+  {
+    "id": "act_e7322dbe67",
+    "timestamp": "2026-12-04T11:35:40.635130+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "User Alpha signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_6071eb3309",
+    "timestamp": "2026-12-04T11:36:02.251140+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_f6b64559"
+    }
+  },
+  {
+    "id": "act_8fbbb1a43f",
+    "timestamp": "2026-12-04T11:36:08.537048+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_f6b64559"
+    }
+  },
+  {
+    "id": "act_23d14ebf4e",
+    "timestamp": "2026-12-04T11:36:08.800200+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alice.tester@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_e5cce1c9a3",
+    "timestamp": "2026-12-04T11:36:16.998066+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me an email summary",
+    "status": "completed",
+    "details": {
+      "run_id": "ee56480e0d90",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_85ed13d95b",
+    "timestamp": "2026-12-04T11:36:21.134204+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me a weekly status update email",
+    "status": "completed",
+    "details": {
+      "run_id": "cf768196886d",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_c26dbee7df",
+    "timestamp": "2026-12-04T11:37:42.876242+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write good morning message",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "1adffbfede68",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_ff054ff9b4",
+    "timestamp": "2026-12-04T11:37:42.920498+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to friend@example.com (Subject: API Reviewed Morning Greeting)",
+    "status": "completed",
+    "details": {
+      "run_id": "1adffbfede68",
+      "to": "friend@example.com"
+    }
+  },
+  {
+    "id": "act_ce1f6987f7",
+    "timestamp": "2026-12-04T11:39:54.914325+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write an email to verify this resume",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "55742a622eb5",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_0abb3bd3a2",
+    "timestamp": "2026-12-04T12:42:38.363316+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "logout",
+    "summary": "Vasu Singhal signed out",
+    "status": "info",
+    "details": {}
+  },
+  {
+    "id": "act_98df7532f5",
+    "timestamp": "2026-12-04T12:43:10.715526+00:00",
+    "user_email": "vasusinghalvas@gmail.com",
+    "user_name": "vasu",
+    "user_role": "operator",
+    "action": "signup",
+    "summary": "New account registered for vasusinghalvas@gmail.com (operator)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_0739afe5fd",
+    "timestamp": "2026-12-04T12:43:56.561016+00:00",
+    "user_email": "vasusinghalvas@gmail.com",
+    "user_name": "vasu",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: hy how are you",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "3212c3e5f506",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_208c64bb0a",
+    "timestamp": "2026-12-04T12:44:05.734749+00:00",
+    "user_email": "vasusinghalvas@gmail.com",
+    "user_name": "vasu",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to vasusinghal2906@gmail.com (Subject: Hy How Are You)",
+    "status": "completed",
+    "details": {
+      "run_id": "3212c3e5f506",
+      "to": "vasusinghal2906@gmail.com"
+    }
+  },
+  {
+    "id": "act_14218182c2",
+    "timestamp": "2026-12-04T12:44:42.690681+00:00",
+    "user_email": "vasusinghalvas@gmail.com",
+    "user_name": "vasu",
+    "user_role": "operator",
+    "action": "logout",
+    "summary": "vasu signed out",
+    "status": "info",
+    "details": {}
+  },
+  {
+    "id": "act_21af56ebb0",
+    "timestamp": "2026-12-04T12:44:49.891843+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_5a96e67826",
+    "timestamp": "2026-12-04T12:45:12.737135+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write good morning message",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "51e0a5a5948c",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_f96613a54d",
+    "timestamp": "2026-12-04T12:45:14.895363+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to friend@example.com (Subject: API Reviewed Morning Greeting)",
+    "status": "completed",
+    "details": {
+      "run_id": "51e0a5a5948c",
+      "to": "friend@example.com"
+    }
+  },
+  {
+    "id": "act_1660131443",
+    "timestamp": "2026-12-04T12:48:44.518495+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write good morning message",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "4dbcb47c5f2e",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_f40410f919",
+    "timestamp": "2026-12-04T12:48:47.027139+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to friend@example.com (Subject: API Reviewed Morning Greeting)",
+    "status": "completed",
+    "details": {
+      "run_id": "4dbcb47c5f2e",
+      "to": "friend@example.com"
+    }
+  },
+  {
+    "id": "act_93099aa0f7",
+    "timestamp": "2026-12-04T12:48:47.928565+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alice.tester@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_ec50fdec73",
+    "timestamp": "2026-12-04T12:48:50.336670+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me an email summary",
+    "status": "completed",
+    "details": {
+      "run_id": "19184650b68f",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_879af76848",
+    "timestamp": "2026-12-04T12:48:52.700651+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me a weekly status update email",
+    "status": "completed",
+    "details": {
+      "run_id": "568456f9840c",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_7dcaee7ec7",
+    "timestamp": "2026-12-04T12:55:34.736059+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28413",
+    "status": "running",
+    "details": {
+      "run_id": "swe_609249a5"
+    }
+  },
+  {
+    "id": "act_f941d6c6d4",
+    "timestamp": "2026-12-04T12:55:55.629293+00:00",
+    "user_email": "dev@example.com",
+    "user_name": "Dev User",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for dev@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_e64521a867",
+    "timestamp": "2026-12-04T12:58:06.780414+00:00",
+    "user_email": "dev@example.com",
+    "user_name": "Dev User",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for dev@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_cda5e74178",
+    "timestamp": "2026-12-04T13:05:23.294832+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_abb41bca55",
+    "timestamp": "2026-12-04T13:05:57.282212+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_6cda766ea1",
+    "timestamp": "2026-12-04T13:06:50.035010+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_eef078ceb0",
+    "timestamp": "2026-12-04T13:06:50.218335+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_3853b59b0a",
+    "timestamp": "2026-12-04T13:07:32.442522+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_cfb11aec07",
+    "timestamp": "2026-12-04T16:16:40.487529+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alpha@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_7ff37f2534",
+    "timestamp": "2026-12-04T16:16:40.559092+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "logout",
+    "summary": "User Alpha signed out",
+    "status": "info",
+    "details": {}
+  },
+  {
+    "id": "act_b51caeee38",
+    "timestamp": "2026-12-04T16:16:40.693758+00:00",
+    "user_email": "alpha@example.com",
+    "user_name": "User Alpha",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "User Alpha signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_c308a6c4c8",
+    "timestamp": "2026-12-04T16:16:40.771513+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/acme/demo/issues/42",
+    "status": "running",
+    "details": {
+      "run_id": "swe_c26775f2"
+    }
+  },
+  {
+    "id": "act_47adcc7a0e",
+    "timestamp": "2026-12-04T16:16:45.784376+00:00",
+    "user_email": "dev@example.com",
+    "user_name": "Dev User",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for dev@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_b1897a718f",
+    "timestamp": "2026-12-04T16:17:15.519367+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_27a4609e"
+    }
+  },
+  {
+    "id": "act_0691cb322f",
+    "timestamp": "2026-12-04T16:17:23.414169+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_27a4609e"
+    }
+  },
+  {
+    "id": "act_c1a20a1698",
+    "timestamp": "2026-12-04T16:17:23.695600+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "signup",
+    "summary": "New account registered for alice.tester@example.com (admin)",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_d43bac980c",
+    "timestamp": "2026-12-04T16:17:32.234275+00:00",
+    "user_email": "alice.tester@example.com",
+    "user_name": "Alice Tester",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me an email summary",
+    "status": "completed",
+    "details": {
+      "run_id": "0f703b3c459b",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_3841d83b91",
+    "timestamp": "2026-12-04T16:17:36.446020+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: Send me a weekly status update email",
+    "status": "completed",
+    "details": {
+      "run_id": "46eaeb29b008",
+      "awaiting_approval": false
+    }
+  },
+  {
+    "id": "act_0068435b0a",
+    "timestamp": "2026-12-04T16:19:15.523627+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write good morning message",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "8f12f2fe732b",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_ed10863ff4",
+    "timestamp": "2026-12-04T16:19:15.672860+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "email_approved",
+    "summary": "Approved & sent email to friend@example.com (Subject: API Reviewed Morning Greeting)",
+    "status": "completed",
+    "details": {
+      "run_id": "8f12f2fe732b",
+      "to": "friend@example.com"
+    }
+  },
+  {
+    "id": "act_34e86dbc0a",
+    "timestamp": "2026-12-04T16:23:21.888623+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "logout",
+    "summary": "Vasu Singhal signed out",
+    "status": "info",
+    "details": {}
+  },
+  {
+    "id": "act_4a3e35fa31",
+    "timestamp": "2026-12-04T16:23:33.933425+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_1deda97bee",
+    "timestamp": "2026-12-04T16:24:02.801087+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28413",
+    "status": "running",
+    "details": {
+      "run_id": "swe_87c4e4ab"
+    }
+  },
+  {
+    "id": "act_97e26f871f",
+    "timestamp": "2026-12-04T16:24:41.674373+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write an email regarding to view this resume",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "be3e21cd7c9e",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_a7682f9c5f",
+    "timestamp": "2026-12-04T16:24:57.840458+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "email_approved",
+    "summary": "Approved & sent email to vasusinghal2906@gmail.com (Subject: to view this resume)",
+    "status": "completed",
+    "details": {
+      "run_id": "be3e21cd7c9e",
+      "to": "vasusinghal2906@gmail.com"
+    }
+  },
+  {
+    "id": "act_59f1312680",
+    "timestamp": "2026-12-05T07:25:42.124459+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "login",
+    "summary": "Vasu Singhal signed in via email/password",
+    "status": "completed",
+    "details": {}
+  },
+  {
+    "id": "act_d6e5595fc1",
+    "timestamp": "2026-12-05T07:26:36.203982+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28413",
+    "status": "running",
+    "details": {
+      "run_id": "swe_f6d79fe7"
+    }
+  },
+  {
+    "id": "act_a7c2946689",
+    "timestamp": "2026-12-05T11:06:56.769378+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28413",
+    "status": "running",
+    "details": {
+      "run_id": "swe_c8e7dc4c"
+    }
+  },
+  {
+    "id": "act_6ff65f0736",
+    "timestamp": "2026-12-05T11:18:00.301699+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'write me the code for 2d dp in cpp'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_d8bd3d23"
+    }
+  },
+  {
+    "id": "act_7b0b15375c",
+    "timestamp": "2026-12-05T11:18:01.116139+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "agent_message",
+    "summary": "Agent message: write me the code for 2d dp in cpp",
+    "status": "running",
+    "details": {
+      "session_id": "sess_d8bd3d23"
+    }
+  },
+  {
+    "id": "act_ece5a624e4",
+    "timestamp": "2026-12-05T11:18:10.396686+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "agent_message",
+    "summary": "Agent message: ?",
+    "status": "running",
+    "details": {
+      "session_id": "sess_d8bd3d23"
+    }
+  },
+  {
+    "id": "act_91204c5e4a",
+    "timestamp": "2026-12-05T11:18:32.612264+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'New Agent Session'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_cdd20f50"
+    }
+  },
+  {
+    "id": "act_88db4c6581",
+    "timestamp": "2026-12-05T11:26:22.393138+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28413",
+    "status": "running",
+    "details": {
+      "run_id": "swe_5d537bf1"
+    }
+  },
+  {
+    "id": "act_5489c9078d",
+    "timestamp": "2026-12-05T11:27:30.446336+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_ecb9d3e0"
+    }
+  },
+  {
+    "id": "act_079517641a",
+    "timestamp": "2026-12-05T11:28:55.445297+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28413",
+    "status": "running",
+    "details": {
+      "run_id": "swe_3ca72704"
+    }
+  },
+  {
+    "id": "act_7fb58344fe",
+    "timestamp": "2026-12-05T11:28:59.753135+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_ddeb4e7b"
+    }
+  },
+  {
+    "id": "act_c0b3f6b055",
+    "timestamp": "2026-12-05T11:29:46.853957+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_ddeb4e7b"
+    }
+  },
+  {
+    "id": "act_e5df8a1c2c",
+    "timestamp": "2026-12-05T11:34:16.217902+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "agent_message",
+    "summary": "Agent message: write me the code for 2d dp in cpp\n4",
+    "status": "running",
+    "details": {
+      "session_id": "sess_d8bd3d23"
+    }
+  },
+  {
+    "id": "act_c65fd78922",
+    "timestamp": "2026-12-05T11:37:17.704757+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_69b82819"
+    }
+  },
+  {
+    "id": "act_3f935f56c1",
+    "timestamp": "2026-12-05T11:37:25.087999+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_69b82819"
+    }
+  },
+  {
+    "id": "act_4f66fc9941",
+    "timestamp": "2026-12-05T11:37:27.860738+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28413",
+    "status": "running",
+    "details": {
+      "run_id": "swe_5cbe3dad"
+    }
+  },
+  {
+    "id": "act_a6f87284f2",
+    "timestamp": "2026-12-05T11:46:17.711940+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_0aea371d"
+    }
+  },
+  {
+    "id": "act_b3609e501c",
+    "timestamp": "2026-12-05T11:46:20.187551+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_0aea371d"
+    }
+  },
+  {
+    "id": "act_97f7d46891",
+    "timestamp": "2026-12-05T12:35:00.626214+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/rudderlabs/rudder-server/issues/7359",
+    "status": "running",
+    "details": {
+      "run_id": "swe_5eb56764"
+    }
+  },
+  {
+    "id": "act_21eca9e0d6",
+    "timestamp": "2026-12-05T12:36:35.156049+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "agent_message",
+    "summary": "Agent message: write me the code for 2d dp in cpp",
+    "status": "running",
+    "details": {
+      "session_id": "sess_d8bd3d23"
+    }
+  },
+  {
+    "id": "act_edaaa1ccab",
+    "timestamp": "2026-12-05T12:40:35.838492+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_efabb4ba"
+    }
+  },
+  {
+    "id": "act_38164cc8ab",
+    "timestamp": "2026-12-05T12:40:51.119783+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_efabb4ba"
+    }
+  },
+  {
+    "id": "act_8431527357",
+    "timestamp": "2026-12-05T12:56:11.319795+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/rudderlabs/rudder-server/issues/7359",
+    "status": "running",
+    "details": {
+      "run_id": "swe_ddde3df5"
+    }
+  },
+  {
+    "id": "act_1bbc0cf10d",
+    "timestamp": "2026-12-05T13:07:47.232669+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/rudderlabs/rudder-server/issues/7359",
+    "status": "running",
+    "details": {
+      "run_id": "swe_73502c64"
+    }
+  },
+  {
+    "id": "act_ac7b55cba8",
+    "timestamp": "2026-12-05T13:27:18.563605+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "agent_message",
+    "summary": "Agent message: hello",
+    "status": "running",
+    "details": {
+      "session_id": "sess_d8bd3d23"
+    }
+  },
+  {
+    "id": "act_89355a085b",
+    "timestamp": "2026-12-05T13:28:48.602815+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "workflow_run",
+    "summary": "Executed workflow: write the mail for completing the code before the deadline",
+    "status": "awaiting_approval",
+    "details": {
+      "run_id": "6e76b0524423",
+      "awaiting_approval": true
+    }
+  },
+  {
+    "id": "act_e69df75a4a",
+    "timestamp": "2026-12-05T13:29:08.096760+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "email_approved",
+    "summary": "Approved & sent email to vasusinghal2906@gmail.com (Subject: Code Completion Reminder)",
+    "status": "completed",
+    "details": {
+      "run_id": "6e76b0524423",
+      "to": "vasusinghal2906@gmail.com"
+    }
+  }
+]

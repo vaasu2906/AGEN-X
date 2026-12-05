@@ -20,6 +20,7 @@ import {
   Sparkles,
   Sun,
   TrainFront,
+  Users,
   Wrench,
   X,
 } from 'lucide-react'
@@ -38,6 +39,7 @@ const navItems = [
   { to: '/tools', label: 'Tools & Audit', icon: Wrench, roles: ['admin', 'operator'] },
   { to: '/data', label: 'Data', icon: FolderKanban, roles: ['admin', 'operator'] },
   { to: '/settings', label: 'LLM Settings', icon: Settings, roles: ['admin', 'operator'] },
+  { to: '/users', label: 'Users & Activity', icon: Users, roles: ['admin'] },
 ]
 
 export default function Navbar({ theme, onToggleTheme }) {

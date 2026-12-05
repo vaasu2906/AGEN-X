@@ -30,8 +30,9 @@ async function request(path, opts = {}) {
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), opts.timeoutMs || env.requestTimeoutMs)
 
+  const isFormData = typeof FormData !== 'undefined' && opts.body instanceof FormData
   const headers = {
-    ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(!isFormData && opts.body ? { 'Content-Type': 'application/json' } : {}),
     ...(opts.headers || {}),
   }
 
@@ -118,8 +119,9 @@ export const api = {
     }
   },
 
-  // Cookie-based authentication endpoints
+  // Cookie-based authentication & Google OAuth endpoints
   authSession: () => request('/auth/me'),
+  authGoogleStatus: () => request('/auth/google/status'),
   authLogin: (email, password) =>
     request('/auth/login', {
       method: 'POST',
@@ -132,24 +134,105 @@ export const api = {
     }),
   authLogout: () => request('/auth/logout', { method: 'POST' }),
 
-  createRun: (goal, recipientEmail) =>
+  createRun: (goal, recipientEmail, requireEmailApproval = false, attachments = []) =>
     request('/runs', {
       method: 'POST',
       timeoutMs: 60000,
       body: JSON.stringify({
         goal,
         ...(recipientEmail ? { recipient_email: recipientEmail } : {}),
+        require_email_approval: Boolean(requireEmailApproval),
+        ...(attachments?.length
+          ? {
+              attachments: attachments.map((a) => ({
+                attachment_id: a.attachment_id,
+                filename: a.filename,
+                content_type: a.content_type,
+                size_bytes: a.size_bytes,
+                is_image: a.is_image,
+              })),
+            }
+          : {}),
+      }),
+    }),
+  resolveRunEmailApproval: (runId, approved, draft = {}) =>
+    request(`/runs/${requireSafeId(runId, 'run ID')}/approve_email`, {
+      method: 'POST',
+      timeoutMs: 60000,
+      body: JSON.stringify({
+        approved: Boolean(approved),
+        ...(draft.to !== undefined ? { to: draft.to } : {}),
+        ...(draft.subject !== undefined ? { subject: draft.subject } : {}),
+        ...(draft.body !== undefined ? { body: draft.body } : {}),
+        ...(draft.attachments !== undefined
+          ? {
+              attachments: (draft.attachments || []).map((a) => ({
+                attachment_id: a.attachment_id,
+                filename: a.filename,
+                content_type: a.content_type,
+                size_bytes: a.size_bytes,
+                is_image: a.is_image,
+              })),
+            }
+          : {}),
       }),
     }),
   listRuns: () => request('/runs'),
   getRun: (runId) => request(`/runs/${requireSafeId(runId, 'run ID')}`),
   listTools: () => request('/tools'),
-  sendEmailDirect: (to, subject, body) =>
+  uploadEmailAttachment: async (file) => {
+    const contentBase64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(new Error('Failed to read selected file.'))
+      reader.readAsDataURL(file)
+    })
+    return request('/email/attachments', {
+      method: 'POST',
+      timeoutMs: 60000,
+      body: JSON.stringify({
+        filename: file.name || 'attachment.bin',
+        content_type: file.type || null,
+        content_base64: contentBase64,
+      }),
+    })
+  },
+  deleteEmailAttachment: (attId) =>
+    request(`/email/attachments/${encodeURIComponent(attId)}`, {
+      method: 'DELETE',
+    }),
+  sendEmailDirect: (to, subject, body, attachments = []) =>
     request('/email/send', {
       method: 'POST',
       timeoutMs: 30000,
-      body: JSON.stringify({ to, subject, body }),
+      body: JSON.stringify({
+        to,
+        subject,
+        body,
+        ...(attachments?.length ? { attachments } : {}),
+      }),
     }),
+
+  // Admin Users & Live Activity Panel
+  getAdminUsers: () => request('/admin/users'),
+  adminCreateUser: (payload) =>
+    request('/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateUser: (email, payload) =>
+    request(`/admin/users/${encodeURIComponent(email)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteUser: (email) =>
+    request(`/admin/users/${encodeURIComponent(email)}`, {
+      method: 'DELETE',
+    }),
+  getAdminActivity: (email = '', limit = 100) =>
+    request(
+      `/admin/activity?limit=${limit}${email ? `&email=${encodeURIComponent(email)}` : ''}`,
+    ),
   getInvoices: () => request('/data/invoices'),
   getCrm: () => request('/data/crm'),
   getOutbox: () => request('/data/outbox'),
@@ -193,8 +276,15 @@ export const api = {
   listSweRuns: () => request('/swe/runs'),
   getSweRun: (runId) => request(`/swe/runs/${requireSafeId(runId, 'SWE run ID')}`),
   checkGithubUser: (token) =>
-    request('/swe/user', {
-      headers: token ? { 'X-GitHub-Token': token } : {},
+    token
+      ? request('/swe/user', {
+          method: 'POST',
+          body: JSON.stringify({ github_token: token, save: true }),
+        })
+      : request('/swe/user'),
+  clearGithubToken: () =>
+    request('/swe/user/token', {
+      method: 'DELETE',
     }),
   approveSweRun: (runId, autoMerge = true) =>
     request(`/swe/runs/${requireSafeId(runId, 'SWE run ID')}/approve`, {
@@ -209,8 +299,16 @@ export const api = {
         reason: stripControlChars(String(reason || 'Rejected by human reviewer')).slice(0, 500),
       }),
     }),
+  cancelSweRun: (runId) =>
+    request(`/swe/runs/${requireSafeId(runId, 'SWE run ID')}/cancel`, {
+      method: 'POST',
+    }),
   mergeSweRunPr: (runId) =>
     request(`/swe/runs/${requireSafeId(runId, 'SWE run ID')}/merge`, { method: 'POST', timeoutMs: 60000 }),
+  mergeSweRunToFork: (runId) =>
+    request(`/swe/runs/${requireSafeId(runId, 'SWE run ID')}/merge-fork`, { method: 'POST', timeoutMs: 60000 }),
+  getSweRunFiles: (runId) =>
+    request(`/swe/runs/${requireSafeId(runId, 'SWE run ID')}/files`),
 
   // Autonomous Antigravity Agent
   listAgentSessions: () => request('/agent/sessions'),
@@ -221,17 +319,34 @@ export const api = {
     }),
   getAgentSession: (sessionId) =>
     request(`/agent/sessions/${requireSafeId(sessionId, 'session ID')}`),
-  sendAgentMessage: (sessionId, message, background = true) =>
+  sendAgentMessage: (sessionId, message, background = true, attachments = []) =>
     request(`/agent/sessions/${requireSafeId(sessionId, 'session ID')}/message`, {
       method: 'POST',
       timeoutMs: 60000,
-      body: JSON.stringify({ message, background }),
+      body: JSON.stringify({
+        message,
+        background,
+        ...(attachments?.length
+          ? {
+              attachments: attachments.map((a) => ({
+                attachment_id: a.attachment_id,
+                filename: a.filename,
+                content_type: a.content_type,
+                size_bytes: a.size_bytes,
+                is_image: a.is_image,
+              })),
+            }
+          : {}),
+      }),
     }),
-  approveAgentAction: (sessionId, approved) =>
+  approveAgentAction: (sessionId, approved, updatedArgs = null) =>
     request(`/agent/sessions/${requireSafeId(sessionId, 'session ID')}/approve`, {
       method: 'POST',
       timeoutMs: 60000,
-      body: JSON.stringify({ approved: Boolean(approved) }),
+      body: JSON.stringify({
+        approved: Boolean(approved),
+        ...(updatedArgs ? { updated_args: updatedArgs } : {}),
+      }),
     }),
   readAgentFile: (sessionId, path) =>
     request(`/agent/sessions/${requireSafeId(sessionId, 'session ID')}/files?path=${encodeURIComponent(path)}`),
@@ -248,7 +363,13 @@ export const api = {
   testLlmConnection: () =>
     request('/settings/llm/test', {
       method: 'POST',
-      timeoutMs: 20000,
+      timeoutMs: 90000,
+    }),
+  getOllamaStatus: () => request('/settings/ollama/status'),
+  startOllama: () =>
+    request('/settings/ollama/start', {
+      method: 'POST',
+      timeoutMs: 30000,
     }),
   getAuditLogs: (runId, limit = 100) =>
     request(`/audit?limit=${limit}${runId ? `&run_id=${encodeURIComponent(runId)}` : ''}`),
@@ -411,10 +532,17 @@ export function transformRunToWorkflow(run) {
     llm: 'PlannerAgent',
   }
 
+  const isAwaitingApproval = Boolean(run.awaiting_approval)
+  const pendingApproval = run.pending_approval || null
+
   const steps = taskList.map((task, i) => {
     const toolName = task.tool_name || task.tool || 'reasoning'
     const isCompleted = task.status === 'succeeded' || task.status === 'completed'
     const isFailed = task.status === 'failed' || task.status === 'skipped' || Boolean(task.error)
+    const isTaskAwaiting =
+      isAwaitingApproval &&
+      (task.status === 'ready' ||
+        (pendingApproval?.task_name && pendingApproval.task_name === task.name))
     const isHighRisk = ['crm', 'email', 'spreadsheet', 'database'].includes(toolName)
     return {
       id: validateSafeId(task.id) || `s${i + 1}`,
@@ -422,8 +550,15 @@ export function transformRunToWorkflow(run) {
       role: toolRoles[toolName] || `${stripControlChars(String(toolName)).charAt(0).toUpperCase() + stripControlChars(String(toolName)).slice(1)}Agent`,
       tool: stripControlChars(String(toolName)),
       description: stripControlChars(String(task.description || task.name || `Execute ${toolName}`)),
-      status: isCompleted ? 'COMPLETED' : isFailed ? 'FAILED' : 'PENDING',
+      status: isTaskAwaiting
+        ? 'AWAITING_APPROVAL'
+        : isCompleted
+        ? 'COMPLETED'
+        : isFailed
+        ? 'FAILED'
+        : 'PENDING',
       risk: isHighRisk ? 'HIGH' : 'LOW',
+      toolArgs: task.tool_args || null,
       result: task.result,
       output: task.result ? JSON.stringify(task.result, null, 2) : '',
       error: task.error ? sanitizeErrorMessage(task.error, 'Step execution failed.') : undefined,
@@ -436,7 +571,7 @@ export function transformRunToWorkflow(run) {
       role: 'CriticAgent',
       tool: 'Verification Engine',
       description: 'Verify execution results against goal and deterministic contracts',
-      status: hasErrors ? 'FAILED' : isPassed ? 'COMPLETED' : 'FAILED',
+      status: isAwaitingApproval ? 'PENDING' : hasErrors ? 'FAILED' : isPassed ? 'COMPLETED' : 'FAILED',
       risk: 'LOW',
     })
   }
@@ -445,7 +580,9 @@ export function transformRunToWorkflow(run) {
   const cost = Number((tokens * 0.000005).toFixed(4))
 
   const emailFeedback = run.email_delivery
-    ? run.email_delivery.status === 'failed'
+    ? run.email_delivery.status === 'awaiting_approval'
+      ? `Email draft for ${run.email_delivery.to || 'recipient'} is ready for your review & approval before sending.`
+      : run.email_delivery.status === 'failed'
       ? `Email delivery failed for ${run.email_delivery.to || 'recipient'}: ${run.email_delivery.error}`
       : `${run.email_delivery.message || `Email delivered to ${run.email_delivery.to}`}`
     : ''
@@ -453,12 +590,14 @@ export function transformRunToWorkflow(run) {
   return {
     id: validateSafeId(run.run_id) || String(run.run_id || ''),
     goal: stripControlChars(String(run.goal || '')),
-    status: hasErrors || !isPassed ? 'FAILED' : 'COMPLETED',
+    status: isAwaitingApproval ? 'AWAITING_APPROVAL' : hasErrors || !isPassed ? 'FAILED' : 'COMPLETED',
+    awaitingApproval: isAwaitingApproval,
+    pendingApproval,
     tokens,
     cost,
     createdAt: run.created_at || new Date().toISOString(),
     elapsed: Number((taskCount * 1.4 + 0.5).toFixed(1)),
-    validationScore: hasErrors || !isPassed ? 40 : 98,
+    validationScore: isAwaitingApproval ? null : hasErrors || !isPassed ? 40 : 98,
     feedback:
       emailFeedback ||
       (isPassed

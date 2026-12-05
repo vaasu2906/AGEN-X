@@ -1,11 +1,12 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ArrowDownRight, ArrowRight, ArrowUpRight, Clock3, FileText, Mail, Plus, Search, Sparkles, Zap } from 'lucide-react'
 import Button from '../components/common/Button'
+import AttachmentPicker from '../components/common/AttachmentPicker'
 import StatusBadge from '../components/common/StatusBadge'
 import { useAuth } from '../context/AuthContext'
 import api, { transformRunToWorkflow } from '../lib/api'
-import { makeWorkflow, templates } from '../mock/mockData'
+import { templates } from '../mock/mockData'
 import { validateEmail, validatePromptGoal } from '../lib/security'
 
 const templateIcons = { file: FileText, mail: Mail, search: Search }
@@ -17,10 +18,18 @@ function formatDate(date) {
 export default function DashboardPage({ workflows, onCreateWorkflow }) {
   const { user } = useAuth()
   const [prompt, setPrompt] = useState('')
-  const [recipientEmail, setRecipientEmail] = useState('')
+  const [recipientEmail, setRecipientEmail] = useState(() => user?.email || '')
+  const [attachments, setAttachments] = useState([])
+  const [requireEmailApproval, setRequireEmailApproval] = useState(true)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const navigate = useNavigate()
+
+  useEffect(() => {
+    if (user?.email) {
+      setRecipientEmail((prev) => (prev ? prev : user.email))
+    }
+  }, [user?.email])
 
   async function execute(goal = prompt) {
     if (loading) return
@@ -44,27 +53,25 @@ export default function DashboardPage({ workflows, onCreateWorkflow }) {
     setLoading(true)
 
     try {
-      const runData = await api.createRun(check.value, validatedRecipient)
+      const runData = await api.createRun(
+        check.value,
+        validatedRecipient,
+        requireEmailApproval,
+        attachments,
+      )
       if (runData && runData.run_id) {
+        setAttachments([])
         const liveWorkflow = transformRunToWorkflow(runData)
         onCreateWorkflow(liveWorkflow)
         navigate(`/workflow/${liveWorkflow.id}`)
         return
       }
+      setError('Backend did not return a valid workflow run.')
     } catch (backendErr) {
-      if (!backendErr?.isNetworkError) {
-        setError(backendErr?.message || 'Workflow execution failed.')
-        setLoading(false)
-        return
-      }
-      // Fall back to local preview only if backend service is unreachable
+      setError(backendErr?.message || 'Workflow execution failed.')
     } finally {
       setLoading(false)
     }
-
-    const workflow = makeWorkflow(check.value)
-    onCreateWorkflow(workflow)
-    navigate(`/workflow/${workflow.id}`)
   }
 
   return (
@@ -84,7 +91,7 @@ export default function DashboardPage({ workflows, onCreateWorkflow }) {
               if (error) setError('')
             }}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); execute() } }}
-            placeholder="e.g. Send an email to recipient@example.com with subject Deployment Status and body All services are healthy."
+            placeholder="Describe what you want the agent to do (e.g. Write a full email asking to review my resume)..."
             rows={3}
             className="min-h-[90px] w-full resize-y bg-transparent px-3 pt-2 text-[14px] leading-6 text-[#ecece5] outline-none placeholder:text-[#666760]"
           />
@@ -98,12 +105,28 @@ export default function DashboardPage({ workflows, onCreateWorkflow }) {
                 setRecipientEmail(e.target.value)
                 if (error) setError('')
               }}
-              placeholder={`Recipient email (optional${user?.email ? ` — defaults to ${user.email}` : ''})`}
+              aria-label="Recipient email"
+              placeholder="Recipient email"
               className="w-full bg-transparent text-xs text-[#ecece5] outline-none placeholder:text-[#666760]"
             />
           </div>
+          <div className="mt-2 border-t border-line/60 px-3 pt-2.5">
+            <AttachmentPicker
+              attachments={attachments}
+              onChange={setAttachments}
+              label="Attach file / image for email"
+            />
+          </div>
           <div className="mt-2 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
-            <div className="flex items-center gap-2 px-2 text-[11px] text-[#777871]"><span className="grid h-6 w-6 place-items-center rounded-md bg-white/[.045]"><Zap size={12} className="text-lime" /></span>Autonomous verification with output contracts</div>
+            <label className="flex cursor-pointer items-center gap-2 px-2 text-[11px] text-[#9b9c94]">
+              <input
+                type="checkbox"
+                checked={requireEmailApproval}
+                onChange={(e) => setRequireEmailApproval(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-line bg-[#11120f] accent-lime"
+              />
+              <span>Review &amp; approve formatted email draft before sending</span>
+            </label>
             <Button type="submit" className="px-4 py-2.5" loading={loading}>Execute workflow<ArrowRight size={15} /></Button>
           </div>
         </div>

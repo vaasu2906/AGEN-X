@@ -3,8 +3,7 @@ import { Navigate, Route, Routes } from 'react-router-dom'
 import Navbar from './components/common/Navbar'
 import ProtectedRoute from './components/common/ProtectedRoute'
 import { useAuth } from './context/AuthContext'
-import { stripControlChars, validateSafeId } from './lib/security'
-import { initialWorkflows } from './mock/mockData'
+import api, { transformRunToWorkflow } from './lib/api'
 import { LoginPage, SignupPage } from './pages/AuthPages'
 import AgentChatPage from './pages/AgentChatPage'
 import AutomationsPage from './pages/AutomationsPage'
@@ -17,42 +16,8 @@ import RailwayPage from './pages/RailwayPage'
 import SettingsPage from './pages/SettingsPage'
 import SweAgentPage from './pages/SweAgentPage'
 import ToolsPage from './pages/ToolsPage'
+import UsersActivityPage from './pages/UsersActivityPage'
 import WorkflowDetailPage from './pages/WorkflowDetailPage'
-
-const STORAGE_KEY = 'agentic-workflows'
-const ALLOWED_WORKFLOW_STATUSES = new Set(['COMPLETED', 'RUNNING', 'FAILED', 'AWAITING_APPROVAL', 'PENDING'])
-
-function sanitizeWorkflowRecord(item) {
-  if (!item || typeof item !== 'object') return null
-  const safeId = validateSafeId(item.id)
-  if (!safeId || typeof item.goal !== 'string') return null
-
-  return {
-    id: safeId,
-    goal: stripControlChars(item.goal, { allowNewlines: true }).slice(0, 4000),
-    status: ALLOWED_WORKFLOW_STATUSES.has(item.status) ? item.status : 'PENDING',
-    tokens: Number.isFinite(Number(item.tokens)) ? Math.max(0, Number(item.tokens)) : 0,
-    cost: Number.isFinite(Number(item.cost)) ? Math.max(0, Number(item.cost)) : 0,
-    createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
-    elapsed: Number.isFinite(Number(item.elapsed)) ? Math.max(0, Number(item.elapsed)) : 0,
-    validationScore: Number.isFinite(Number(item.validationScore)) ? Math.min(100, Math.max(0, Number(item.validationScore))) : 0,
-    feedback: typeof item.feedback === 'string' ? stripControlChars(item.feedback).slice(0, 1000) : '',
-    logs: Array.isArray(item.logs) ? item.logs.slice(0, 200) : [],
-    steps: Array.isArray(item.steps) ? item.steps.slice(0, 50) : [],
-    isLiveRun: Boolean(item.isLiveRun),
-  }
-}
-
-function loadWorkflows() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY))
-    if (!Array.isArray(saved)) return initialWorkflows
-    const sanitized = saved.map(sanitizeWorkflowRecord).filter(Boolean).slice(0, 50)
-    return sanitized.length > 0 ? sanitized : initialWorkflows
-  } catch {
-    return initialWorkflows
-  }
-}
 
 function ProtectedLayout({ children, theme, onToggleTheme }) {
   return (
@@ -65,7 +30,7 @@ function ProtectedLayout({ children, theme, onToggleTheme }) {
 
 export default function App() {
   const { isAuthenticated } = useAuth()
-  const [workflows, setWorkflows] = useState(loadWorkflows)
+  const [workflows, setWorkflows] = useState([])
   const [theme, setTheme] = useState(() => {
     try {
       return localStorage.getItem('agentic-theme') === 'light' ? 'light' : 'dark'
@@ -83,20 +48,30 @@ export default function App() {
     }
   }, [theme])
 
+  // Load real backend workflow runs whenever authenticated, and clear on logout
   useEffect(() => {
     try {
-      // Persist only non-live local preview workflows to avoid caching sensitive backend payloads
-      const safeToCache = workflows.filter((w) => !w.isLiveRun).slice(0, 50)
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(safeToCache))
+      localStorage.removeItem('agentic-workflows')
     } catch {
-      // Storage unavailable fallback
+      /* ignore */
     }
-  }, [workflows])
-
-  // Clear live backend workflows from memory on logout
-  useEffect(() => {
     if (!isAuthenticated) {
-      setWorkflows((current) => current.filter((w) => !w.isLiveRun))
+      setWorkflows([])
+      return undefined
+    }
+    let mounted = true
+    api
+      .listRuns()
+      .then((res) => {
+        if (mounted && Array.isArray(res?.runs)) {
+          setWorkflows(res.runs.map(transformRunToWorkflow))
+        }
+      })
+      .catch(() => {
+        /* keep current empty list if offline */
+      })
+    return () => {
+      mounted = false
     }
   }, [isAuthenticated])
 
@@ -236,6 +211,18 @@ export default function App() {
             element={
               <ProtectedLayout theme={theme} onToggleTheme={toggleTheme}>
                 <McpPage />
+              </ProtectedLayout>
+            }
+          />
+        </Route>
+
+        {/* Admin-only User Monitoring Panel */}
+        <Route element={<ProtectedRoute allowedRoles={['admin']} />}>
+          <Route
+            path="/users"
+            element={
+              <ProtectedLayout theme={theme} onToggleTheme={toggleTheme}>
+                <UsersActivityPage />
               </ProtectedLayout>
             }
           />

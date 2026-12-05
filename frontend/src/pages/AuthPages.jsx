@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, ArrowRight, Sparkles } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import Button from '../components/common/Button'
@@ -24,9 +24,25 @@ export function AuthPage({ mode }) {
   const { isAuthenticated, login, loginWithGoogle, signup } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
+  const [searchParams] = useSearchParams()
   const [error, setError] = useState('')
+  const [googleSetupRedirect, setGoogleSetupRedirect] = useState('')
   const [loading, setLoading] = useState(false)
   const [form, setForm] = useState({ name: '', email: '', password: '' })
+
+  useEffect(() => {
+    const gErr = searchParams.get('google_error')
+    if (gErr) {
+      const msgMap = {
+        not_configured:
+          'Google OAuth credentials (GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET) are not configured in .env yet.',
+        invalid_state: 'Google Sign-In state expired or mismatched. Please try again.',
+        unverified_email: 'Your Google account email is not verified.',
+        oauth_failed: 'Google Sign-In failed while verifying your account. Please try again.',
+      }
+      setError(msgMap[gErr] || `Google Sign-In error: ${gErr}`)
+    }
+  }, [searchParams])
 
   const redirectTo = validateInternalRedirect(location.state?.from?.pathname, '/')
   if (isAuthenticated) return <Navigate to={redirectTo} replace />
@@ -64,11 +80,17 @@ export function AuthPage({ mode }) {
 
   async function googleSignIn() {
     setError('')
+    setGoogleSetupRedirect('')
     setLoading(true)
     try {
-      await loginWithGoogle()
-      navigate(redirectTo, { replace: true })
+      const signedInUser = await loginWithGoogle()
+      if (signedInUser) {
+        navigate(redirectTo, { replace: true })
+      }
     } catch (err) {
+      if (err?.isGoogleSetupRequired) {
+        setGoogleSetupRedirect(err.redirectUri || `${window.location.origin}/api/auth/google/callback`)
+      }
       setError(sanitizeErrorMessage(err, 'Google sign in is unavailable right now.'))
     } finally {
       setLoading(false)
@@ -84,6 +106,13 @@ export function AuthPage({ mode }) {
         <div className="rounded-[20px] border border-line bg-[#171815]/90 p-7 shadow-[0_20px_80px_rgba(0,0,0,.26)] sm:p-9">
           <div className="mb-7"><p className="mb-2 text-[11px] font-bold uppercase tracking-[.18em] text-lime">{isSignup ? 'Get started' : 'Welcome back'}</p><h1 className="font-display text-[27px] font-bold tracking-tight text-[#f0f0ea]">{isSignup ? 'Create your account' : 'Sign in to Agenix'}</h1><p className="mt-2 text-[13px] leading-5 text-[#92938d]">{isSignup ? 'Build workflows that take the busywork off your plate.' : 'Your workflows are ready when you are.'}</p></div>
           {error && <div role="alert" className="mb-4 rounded-lg border border-red-400/20 bg-red-400/[.07] px-3 py-2.5 text-xs text-red-200">{error}</div>}
+          {googleSetupRedirect && (
+            <div className="mb-4 rounded-xl border border-amber-400/25 bg-[#1b1a12] p-3 text-[11px] leading-relaxed text-[#e6e2cf]">
+              <p className="font-semibold text-amber-300">Enable Google OAuth in `.env`</p>
+              <p className="mt-1">Add `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from Google Cloud Console with Authorized Redirect URI:</p>
+              <code className="mt-1.5 block break-all rounded bg-[#11120f] px-2 py-1 font-mono text-[10px] text-lime">{googleSetupRedirect}</code>
+            </div>
+          )}
           <Button variant="secondary" className="w-full border-[#363731] py-3 text-[#e7e7e1]" onClick={googleSignIn} disabled={loading}><GoogleIcon />Continue with Google</Button>
           <div className="my-5 flex items-center gap-3"><span className="h-px flex-1 bg-line" /><span className="text-[10px] uppercase tracking-[.14em] text-[#70716b]">or continue with email</span><span className="h-px flex-1 bg-line" /></div>
           <form className="space-y-4" onSubmit={submit} noValidate>
@@ -96,7 +125,7 @@ export function AuthPage({ mode }) {
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                   className="auth-input"
-                  placeholder="Alex Morgan"
+                  placeholder="Enter your full name"
                 />
               </label>
             )}
@@ -109,7 +138,7 @@ export function AuthPage({ mode }) {
                 value={form.email}
                 onChange={(e) => setForm({ ...form, email: e.target.value })}
                 className="auth-input"
-                placeholder="you@example.com"
+                placeholder="Enter your email address"
               />
             </label>
             <label className="block">

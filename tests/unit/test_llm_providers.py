@@ -3,8 +3,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from fastapi.testclient import TestClient
+
+from src.api.main import app
 from src.llm.gateway import ModelGateway
-from src.llm.providers import LLMSettingsStore
+from src.llm.providers import LLMSettingsStore, check_ollama_status, start_local_ollama
 
 
 class TestPluggableLLMProviders:
@@ -83,3 +86,53 @@ class TestPluggableLLMProviders:
             chunks = list(gw.stream_chat([{"role": "user", "content": "hi"}]))
 
         assert "".join(chunks) == "Hello world!"
+
+    def test_check_ollama_status_running_and_offline(self):
+        mock_resp = Mock()
+        mock_resp.raise_for_status = Mock()
+        mock_resp.text = '{"models": [{"name": "hermes3:8b"}]}'
+        mock_resp.json.return_value = {"models": [{"name": "hermes3:8b"}]}
+        with patch("requests.get", return_value=mock_resp):
+            st = check_ollama_status("http://localhost:11434/v1")
+        assert st["running"] is True
+        assert st["url"] == "http://127.0.0.1:11434"
+        assert st["models"] == ["hermes3:8b"]
+        assert st["hermes_ready"] is True
+
+        with patch("requests.get", side_effect=OSError("connection refused")):
+            down = check_ollama_status("http://127.0.0.1:11434/v1")
+        assert down["running"] is False
+        assert "ollama list" in down["check_command"]
+
+    def test_start_local_ollama_spawns_detached_process(self):
+        states = [
+            {"running": False, "url": "http://127.0.0.1:11434", "models": []},
+            {"running": True, "url": "http://127.0.0.1:11434", "models": ["hermes3:8b"], "hermes_ready": True},
+        ]
+        with patch("src.llm.providers.check_ollama_status", side_effect=states), \
+             patch("src.llm.providers.shutil.which", return_value="ollama"), \
+             patch("src.llm.providers.subprocess.Popen") as mock_popen, \
+             patch("src.llm.providers.time.sleep"):
+            res = start_local_ollama(wait_seconds=1.5)
+        assert res["running"] is True
+        mock_popen.assert_called_once()
+        assert mock_popen.call_args.args[0] == ["ollama", "serve"]
+
+    def test_ollama_status_api_route(self):
+        client = TestClient(app)
+        with patch("src.api.routes.check_ollama_status", return_value={"running": True, "models": ["hermes3:8b"]}):
+            resp = client.get("/api/settings/ollama/status")
+        assert resp.status_code == 200
+        assert resp.json()["running"] is True
+
+    def test_extract_json_handles_trailing_extra_data_and_prose(self):
+        from src.llm.client import LLMClient
+
+        raw = (
+            "Here is the fix:\n```json\n"
+            '{"target_file": "app.py", "reasoning": "fix", "edits": [{"file": "app.py", "search": "a", "replace": "b"}]}\n'
+            "```\nNote: also see {\"extra\": 123} below."
+        )
+        parsed = LLMClient.extract_json(raw)
+        assert parsed["target_file"] == "app.py"
+        assert parsed["edits"][0]["replace"] == "b"

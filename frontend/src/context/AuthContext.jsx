@@ -6,7 +6,7 @@ import { stripControlChars, validateEmail, validateName, validatePassword } from
 const AuthContext = createContext(null)
 
 const LEGACY_STORAGE_KEYS = ['agentic-user', 'agentic-github-token']
-const SESSION_DURATION_MS = 30 * 60 * 1000
+const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 const ALLOWED_ROLES = new Set(['admin', 'operator', 'user'])
 
 function purgeLegacyAuthStorage() {
@@ -166,16 +166,19 @@ export function AuthProvider({ children }) {
 
   const loginWithGoogle = useCallback(async () => {
     if (!env.isDemoAuthEnabled) {
-      throw new Error('Google sign-in requires backend OAuth configuration.')
+      const status = await api.authGoogleStatus()
+      if (!status?.configured) {
+        const err = new Error(
+          'Google OAuth is not configured on this server yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env to enable Google Sign-In.',
+        )
+        err.isGoogleSetupRequired = true
+        err.redirectUri = status?.redirect_uri || ''
+        throw err
+      }
+      window.location.assign(`${env.apiBaseUrl}/api/auth/google/start`)
+      return null
     }
-    const demoUser = normalizeUser({
-      email: 'demo.operator@example.com',
-      name: 'Demo Operator',
-      role: 'operator',
-      expiresAt: Date.now() + SESSION_DURATION_MS,
-    })
-    setUser(demoUser)
-    return demoUser
+    throw new Error('Demo authentication is disabled. Configure Google OAuth or sign in with your account.')
   }, [])
 
   const logout = useCallback(async () => {

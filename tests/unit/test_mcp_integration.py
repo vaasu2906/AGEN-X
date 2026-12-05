@@ -180,6 +180,7 @@ class TestMCPFastAPIRoutesAndAgentIntegration:
 
         # Verify AutonomousAgentEngine shorthand mcp:<server_id>:<tool_name>
         settings = LLMSettingsStore(store_path=tmp_path / "llm.json")
+        monkeypatch.setattr(routes, "llm_settings_store", settings)
         auto = AutonomousAgentEngine(
             store_path=tmp_path / "sessions.json",
             sandbox_root=tmp_path / "sandboxes",

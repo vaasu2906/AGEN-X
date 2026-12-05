@@ -358,7 +358,7 @@ export default function McpPage() {
                   required
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
-                  placeholder="https://example.com/mcp"
+                  placeholder="Enter MCP server HTTP URL"
                   className="rounded-xl border border-line bg-[#1b1c19] px-3 py-2 text-xs text-white outline-none focus:border-lime"
                 />
                 <input

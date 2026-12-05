@@ -22,6 +22,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.llm.client import LLMClient, LLMUnavailableError
+from src.llm.gateway import ModelGateway
 from src.observability.audit_logger import AuditLogger, audit_logger as default_audit_logger
 
 DATA_DIR = Path(__file__).resolve().parents[3] / "data"
@@ -466,14 +468,40 @@ class DotsRailwayManager:
         store_path: Path | str = DEFAULT_RAILWAY_BOOKINGS_PATH,
         vault_path: Path | str = DEFAULT_RAILWAY_VAULT_PATH,
         auditor: Optional[AuditLogger] = None,
+        gateway: Optional[ModelGateway] = None,
     ):
         self.store_path = Path(store_path)
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
         self.vault = RailwayVaultStore(store_path=vault_path)
         self.auditor = auditor or default_audit_logger
+        self.gateway = gateway or ModelGateway(role="planner", request_timeout=20.0)
         self._lock = threading.Lock()
         self._jobs: Dict[str, RailwayBookingJob] = {}
         self._load()
+
+    def _llm_parse_booking(
+        self, command: str, ref_ist: datetime.datetime
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Uses local Hermes / configured Planner LLM to extract Tatkal entities, falling back cleanly if offline."""
+        system = (
+            "You are the DOTS Railway Tatkal Booking Planner. Extract booking parameters from the user's request.\n"
+            f"Current IST date: {ref_ist.date().isoformat()}.\n"
+            "Return ONLY ONE JSON object:\n"
+            '{"origin": "station name or code or null", "destination": "station name or code or null", '
+            '"journey_date": "YYYY-MM-DD or null", "travel_class": "1A|2A|3A|3E|CC|EC|SL|2S or null", '
+            '"quota": "TATKAL|PREMIUM_TATKAL|GENERAL", "preferred_trains": [], '
+            '"auto_debit": false, "max_budget_limit": null}'
+        )
+        try:
+            resp = self.gateway.generate(
+                role="planner", system=system, user=command, max_tokens=350, temperature=0.0
+            )
+            parsed = LLMClient.extract_json(resp.text)
+            raw_info = resp.raw or {}
+            model_tag = f"{raw_info.get('backend', 'llm')}:{raw_info.get('model', 'hermes')}"
+            return parsed, model_tag
+        except (LLMUnavailableError, Exception):
+            return None, None
 
     def _load(self) -> None:
         if not self.store_path.exists():
@@ -567,22 +595,47 @@ class DotsRailwayManager:
             raise ValueError("Provide a booking command or explicit origin and destination stations.")
 
         vault_data = self.vault.get()
+        ref_ist = now_ist or _now_ist()
+
+        # Ask local Hermes / Planner LLM to extract entities first (falls back deterministically if offline)
+        llm_data, llm_tag = (self._llm_parse_booking(clean_cmd, ref_ist) if clean_cmd else (None, None))
+        llm_data = llm_data or {}
 
         # 1. Extract route
         orig_obj = _resolve_station(origin) if origin else None
         dest_obj = _resolve_station(destination) if destination else None
         if not orig_obj or not dest_obj:
             p_orig, p_dest = self._extract_route_from_text(clean_cmd)
-            orig_obj = orig_obj or p_orig
-            dest_obj = dest_obj or p_dest
+            orig_obj = orig_obj or p_orig or (
+                _resolve_station(str(llm_data.get("origin"))) if llm_data.get("origin") else None
+            )
+            dest_obj = dest_obj or p_dest or (
+                _resolve_station(str(llm_data.get("destination"))) if llm_data.get("destination") else None
+            )
 
         # 2. Extract journey date & quota & class
-        resolved_date = _resolve_journey_date(clean_cmd, explicit_date=journey_date, now_ist=now_ist)
-        resolved_quota = (quota or ("PREMIUM_TATKAL" if "premium tatkal" in clean_cmd.lower() else "TATKAL")).upper()
-        resolved_class, class_note = _extract_class_and_ambiguous(clean_cmd, explicit_class=travel_class)
+        resolved_date = _resolve_journey_date(
+            clean_cmd,
+            explicit_date=journey_date or (str(llm_data["journey_date"]) if llm_data.get("journey_date") else None),
+            now_ist=ref_ist,
+        )
+        llm_quota = str(llm_data.get("quota") or "").strip().upper()
+        resolved_quota = (
+            quota
+            or (
+                "PREMIUM_TATKAL"
+                if "premium tatkal" in clean_cmd.lower()
+                else (llm_quota if llm_quota in ("TATKAL", "PREMIUM_TATKAL", "GENERAL") else "TATKAL")
+            )
+        ).upper()
+        llm_cls = str(llm_data.get("travel_class") or "").strip().upper()
+        resolved_class, class_note = _extract_class_and_ambiguous(
+            clean_cmd,
+            explicit_class=travel_class or (llm_cls if llm_cls in ALL_CLASSES else None),
+        )
 
         # 3. Preferred trains (if any mentioned explicitly like 12056)
-        trains_mentioned = list(preferred_trains or [])
+        trains_mentioned = list(preferred_trains or llm_data.get("preferred_trains") or [])
         for tm in re.findall(r"\b(\d{5})\b", clean_cmd):
             if tm not in trains_mentioned:
                 trains_mentioned.append(tm)
@@ -656,6 +709,8 @@ class DotsRailwayManager:
         )
         if class_note:
             job.notes.append(class_note)
+        if llm_tag:
+            job.notes.append(f"Planner LLM used: {llm_tag}")
 
         self._transition(
             job,

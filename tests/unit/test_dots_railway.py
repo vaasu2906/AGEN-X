@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import datetime
+import json
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -258,3 +259,75 @@ class TestDotsRailwayAPIAndAgent:
         assert final_b["status"] == "CONFIRMED"
         assert final_b["pnr"] == "4128901234"
         assert final_b["ticket_summary"]["source"] == "official_irctc_live"
+
+    def test_dots_railway_and_swe_coder_route_exclusively_to_local_hermes_without_api_key(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("LLM_PROVIDER", "hermes")
+        monkeypatch.setenv("HERMES_MODEL", "hermes3:8b")
+        monkeypatch.setenv("AGENTIC_ALLOW_CLOUD_FALLBACK", "0")
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+        settings = LLMSettingsStore(store_path=tmp_path / "llm.json")
+        gw_planner = ModelGateway(role="planner", settings_store=settings)
+        mgr = DotsRailwayManager(
+            store_path=tmp_path / "rail_bookings.json",
+            vault_path=tmp_path / "rail_vault.json",
+            auditor=AuditLogger(log_path=tmp_path / "audit.jsonl"),
+            gateway=gw_planner,
+        )
+        mgr.vault.update(
+            {
+                "passengers": [
+                    {"name": "Vasu", "age": 24, "gender": "M", "berth_preference": "SL"}
+                ]
+            }
+        )
+
+        fixed_now = datetime.datetime(2026, 12, 4, 12, 0, tzinfo=IST)
+
+        def fake_post(url, *args, **kwargs):
+            resp = Mock()
+            resp.raise_for_status = Mock()
+            model = kwargs["json"]["model"]
+            assert model == "hermes3:8b"
+            assert "11434" in url
+            resp.json.return_value = {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "origin": "New Delhi",
+                                    "destination": "Patna",
+                                    "journey_date": "2026-12-05",
+                                    "travel_class": "2A",
+                                    "quota": "TATKAL",
+                                    "preferred_trains": [],
+                                    "auto_debit": False,
+                                    "max_budget_limit": None,
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+            return resp
+
+        with patch("src.llm.providers.requests.post", side_effect=fake_post):
+            job = mgr.plan_and_create(
+                "Please arrange 2nd AC tatkal tomorrow heading to Patna starting at New Delhi",
+                now_ist=fixed_now,
+            )
+            assert job.origin_code == "NDLS"
+            assert job.destination_code == "PNBE"
+            assert job.travel_class == "2A"
+            assert job.status == "SCHEDULED"
+            assert any("Planner LLM used: hermes:hermes3:8b" in n for n in job.notes)
+
+            # Verify SWE-Agent coder role also runs purely on local Hermes without any API key
+            coder_gw = ModelGateway(role="coder", settings_store=settings)
+            coder_resp = coder_gw.generate(role="coder", system="sys", user="fix bug")
+            assert coder_resp.raw["backend"] == "hermes"
+            assert coder_resp.raw["model"] == "hermes3:8b"

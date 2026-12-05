@@ -147,3 +147,18 @@ class TestPlannerUsesGatewayByDefault:
         with patch("requests.post", side_effect=ConnectionError("refused")):
             graph = planner.run("Automate customer invoice reminders")
         assert len(graph.tasks) > 0
+
+    def test_installed_ollama_fallback_adds_smaller_model_outside_pytest(self, monkeypatch, tmp_path):
+        from src.llm.providers import LLMSettingsStore
+
+        store = LLMSettingsStore(store_path=tmp_path / "llm.json")
+        store.update({"active_provider": "hermes", "hermes_model": "hermes3:8b"})
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        gw = ModelGateway(role="coder", settings_store=store)
+        with patch(
+            "src.llm.gateway.check_ollama_status",
+            return_value={"running": True, "models": ["hermes3:8b", "llama3.2:1b"]},
+        ):
+            calls = gw._candidate_calls("coder")
+        assert calls[0] == ("hermes", "hermes3:8b", False)
+        assert ("ollama", "llama3.2:1b", True) in calls

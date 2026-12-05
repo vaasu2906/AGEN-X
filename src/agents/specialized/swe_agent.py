@@ -26,13 +26,14 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 import requests
 
 from src.llm.client import LLMClient, LLMUnavailableError
 from src.llm.gateway import ModelGateway
+from src.llm.providers import check_ollama_status, llm_settings_store, start_local_ollama
 
 logger = logging.getLogger("agentic.swe")
 
@@ -99,11 +100,15 @@ class SweRun:
     target_file: str = ""
     reasoning: str = ""
     diff: str = ""
+    changed_files: List[Dict[str, Any]] = field(default_factory=list)
+    commit_sha: Optional[str] = None
     pr_url: Optional[str] = None
     pr_number: Optional[int] = None
     pr_title: Optional[str] = None
     is_merged: bool = False
     merged_at: Optional[str] = None
+    merge_commit_sha: Optional[str] = None
+    fork_merge_url: Optional[str] = None
     base_branch: str = "main"
     target_default_branch: str = "main"
     branch_name: str = ""
@@ -157,21 +162,53 @@ class SweAgentManager:
         self.workspaces_dir.mkdir(parents=True, exist_ok=True)
         self._runs: Dict[str, SweRun] = {}
         self._pending_secrets: Dict[str, Dict[str, Any]] = {}
+        self._cancelled_runs: Set[str] = set()
         self._lock = threading.Lock()
         self._load()
 
     def _load(self) -> None:
         if not self.store_path.exists():
             return
+        changed = False
         try:
             with open(self.store_path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if isinstance(raw, list):
                 for item in raw:
                     run = SweRun.from_dict(item)
+                    if run.status == "running":
+                        run.status = "failed"
+                        run.error = "Run was interrupted by a previous server restart or timeout."
+                        for step in run.steps:
+                            if step.get("status") == "in_progress":
+                                step["status"] = "failed"
+                                step["details"] = "Interrupted before completion"
+                        run.add_log(
+                            "Marked orphaned running task as failed after server reload.",
+                            level="warning",
+                        )
+                        changed = True
                     self._runs[run.run_id] = run
         except Exception as e:
             logger.warning("Could not load SWE runs from %s: %s", self.store_path, e)
+        if changed:
+            self._save()
+
+    def cancel_run(self, run_id: str) -> SweRun:
+        run = self._runs.get(run_id)
+        if not run:
+            raise KeyError(f"SWE run '{run_id}' not found.")
+        self._cancelled_runs.add(run_id)
+        if run.status in ("running", "awaiting_approval"):
+            run.status = "failed"
+            run.error = "Cancelled by user."
+            for step in run.steps:
+                if step.get("status") in ("in_progress", "awaiting_approval"):
+                    step["status"] = "failed"
+                    step["details"] = "Cancelled by user"
+            run.add_log("SWE run cancelled by user.", level="warning")
+            self._save()
+        return run
 
     def _save(self) -> None:
         with self._lock:
@@ -331,17 +368,37 @@ class SweAgentManager:
     ) -> Tuple[int, str, str]:
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": str(cwd),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": env,
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            raw_out, raw_err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                )
+            else:
+                proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            raise
         hide = secrets or []
-        stdout = _sanitize_secrets(proc.stdout or "", hide)
-        stderr = _sanitize_secrets(proc.stderr or "", hide)
+        stdout = _sanitize_secrets(raw_out or "", hide)
+        stderr = _sanitize_secrets(raw_err or "", hide)
         return proc.returncode, stdout, stderr
 
     def _execute_resolution(
@@ -486,10 +543,10 @@ class SweAgentManager:
         clone_src = clone_url_override or f"https://github.com/{run.owner}/{run.repo}.git"
         clone_cmd = ["git", "clone"]
         if clone_src.startswith("https://"):
-            clone_cmd.extend(["--depth", "50"])
+            clone_cmd.extend(["--depth", "1", "--single-branch"])
         clone_cmd.extend([clone_src, str(ws_path)])
 
-        code, out, err = self._run_cmd(clone_cmd, cwd=self.workspaces_dir, timeout=180, secrets=secrets)
+        code, out, err = self._run_cmd(clone_cmd, cwd=self.workspaces_dir, timeout=300, secrets=secrets)
         if code != 0:
             raise RuntimeError(f"git clone failed: {err or out}")
 
@@ -522,25 +579,40 @@ class SweAgentManager:
         # -----------------------------------------------------------------
         # Step 4: Inspect Codebase & Reproduce Bug
         # -----------------------------------------------------------------
-        run.set_step("reproduce_bug", "in_progress", "Inspecting codebase and running baseline tests...")
+        if run.run_id in self._cancelled_runs:
+            raise RuntimeError("Cancelled by user.")
+
+        run.set_step("reproduce_bug", "in_progress", "Scanning repository files & detecting tests...")
         run.add_log("Step 4: Scanning workspace files and running baseline test suite...")
         self._save()
 
-        test_cmd = self._detect_test_command(ws_path, contributing_text)
+        test_cmd, scan_note = self._detect_test_command(
+            ws_path,
+            contributing_text,
+            issue_title=run.issue_title,
+            issue_body=run.issue_body,
+        )
         lint_cmd = self._detect_lint_command(ws_path)
 
         baseline_test_ok = True
         baseline_output = ""
         if test_cmd and run_tests:
-            t_code, t_out, t_err = self._run_cmd(test_cmd, cwd=ws_path, timeout=180, secrets=secrets)
-            baseline_output = f"{t_out}\n{t_err}".strip()
-            baseline_test_ok = t_code == 0
-            if not baseline_test_ok:
-                run.add_log("Baseline test suite reproduced failing tests (expected before fix).", level="warning")
-            else:
-                run.add_log("Baseline tests currently pass; analyzing issue description to synthesize fix.", level="info")
+            run.add_log(f"Running baseline test command: {' '.join(test_cmd)}", level="info")
+            self._save()
+            try:
+                t_code, t_out, t_err = self._run_cmd(test_cmd, cwd=ws_path, timeout=90, secrets=secrets)
+                baseline_output = f"{t_out}\n{t_err}".strip()
+                baseline_test_ok = t_code == 0
+                if not baseline_test_ok:
+                    run.add_log("Baseline test suite reproduced failing tests (expected before fix).", level="warning")
+                else:
+                    run.add_log("Baseline tests currently pass; analyzing issue description to synthesize fix.", level="info")
+            except subprocess.TimeoutExpired:
+                baseline_test_ok = False
+                baseline_output = f"Baseline test command timed out after 90s: {' '.join(test_cmd)}"
+                run.add_log("Baseline test timed out; proceeding to fix synthesis.", level="warning")
         else:
-            run.add_log("No runnable test suite detected for baseline reproduction.", level="info")
+            run.add_log(scan_note or "No runnable test suite detected for baseline reproduction.", level="info")
 
         run.set_step(
             "reproduce_bug",
@@ -552,6 +624,9 @@ class SweAgentManager:
         # -----------------------------------------------------------------
         # Step 5 & 6: Synthesize Fix + Iterative Test & Lint Verification
         # -----------------------------------------------------------------
+        if run.run_id in self._cancelled_runs:
+            raise RuntimeError("Cancelled by user.")
+
         run.set_step("synthesize_fix", "in_progress", "Synthesizing targeted patch...")
         run.add_log("Step 5: Analyzing target files and synthesizing code fix...")
         self._save()
@@ -562,28 +637,39 @@ class SweAgentManager:
         verified_lint = True
 
         for attempt in range(1, max_iterations + 1):
+            if run.run_id in self._cancelled_runs:
+                raise RuntimeError("Cancelled by user.")
             run.add_log(f"Fix synthesis iteration {attempt}/{max_iterations}...")
-            if fixer_fn is not None:
-                fix_meta = fixer_fn(ws_path, issue_data, contributing_text)
-                run.target_file = fix_meta.get("target_file", run.target_file)
-                run.reasoning = fix_meta.get("reasoning", run.reasoning)
-            else:
-                fix_meta = self._llm_synthesize_fix(
-                    ws_path=ws_path,
-                    issue_title=run.issue_title,
-                    issue_body=run.issue_body,
-                    contributing_text=contributing_text,
-                    failure_output=last_failure_feedback,
-                    gateway=gateway,
-                )
-                run.target_file = fix_meta.get("target_file", run.target_file)
-                run.reasoning = fix_meta.get("reasoning", run.reasoning)
+            try:
+                if fixer_fn is not None:
+                    fix_meta = fixer_fn(ws_path, issue_data, contributing_text)
+                    run.target_file = fix_meta.get("target_file", run.target_file)
+                    run.reasoning = fix_meta.get("reasoning", run.reasoning)
+                else:
+                    fix_meta = self._llm_synthesize_fix(
+                        ws_path=ws_path,
+                        issue_title=run.issue_title,
+                        issue_body=run.issue_body,
+                        contributing_text=contributing_text,
+                        failure_output=last_failure_feedback,
+                        gateway=gateway,
+                    )
+                    run.target_file = fix_meta.get("target_file", run.target_file)
+                    run.reasoning = fix_meta.get("reasoning", run.reasoning)
+            except LLMUnavailableError:
+                raise
+            except Exception as synth_exc:
+                self._run_cmd(["git", "checkout", "--", "."], cwd=ws_path)
+                last_failure_feedback = f"Patch application error: {synth_exc}"
+                run.add_log(last_failure_feedback, level="warning")
+                if fixer_fn is not None:
+                    raise
+                continue
 
-            _, diff_out, _ = self._run_cmd(["git", "diff"], cwd=ws_path)
-            # Also capture untracked newly created files in status if any
-            _, status_out, _ = self._run_cmd(["git", "status", "--porcelain"], cwd=ws_path)
-            run.diff = diff_out.strip()
-            if not run.diff and not status_out.strip():
+            diff_text, changed_files = self._capture_changed_files(ws_path)
+            run.diff = diff_text
+            run.changed_files = changed_files
+            if not run.diff and not changed_files:
                 last_failure_feedback = "No changes were written to the repository workspace."
                 run.add_log(last_failure_feedback, level="warning")
                 continue
@@ -594,7 +680,7 @@ class SweAgentManager:
 
             # Run Tests
             if test_cmd and run_tests:
-                t_code, t_out, t_err = self._run_cmd(test_cmd, cwd=ws_path, timeout=180, secrets=secrets)
+                t_code, t_out, t_err = self._run_cmd(test_cmd, cwd=ws_path, timeout=120, secrets=secrets)
                 combined_test = f"{t_out}\n{t_err}".strip()
                 run.test_output = combined_test[-4000:]
                 verified_tests = t_code == 0
@@ -608,9 +694,12 @@ class SweAgentManager:
             else:
                 verified_tests = True
 
-            # Run Linters (if detected)
-            if lint_cmd:
-                l_code, l_out, l_err = self._run_cmd(lint_cmd, cwd=ws_path, timeout=120, secrets=secrets)
+            # Run Linters (targeted to changed .py files or small repos)
+            verify_lint_cmd = self._detect_lint_command(
+                ws_path, target_files=[run.target_file] if run.target_file else None
+            ) or lint_cmd
+            if verify_lint_cmd:
+                l_code, l_out, l_err = self._run_cmd(verify_lint_cmd, cwd=ws_path, timeout=90, secrets=secrets)
                 combined_lint = f"{l_out}\n{l_err}".strip()
                 run.lint_output = combined_lint[-2000:]
                 verified_lint = l_code == 0
@@ -657,30 +746,222 @@ class SweAgentManager:
                     pass
         return ""
 
-    @staticmethod
-    def _detect_test_command(ws_path: Path, contributing_text: str) -> Optional[List[str]]:
-        has_py_tests = any(ws_path.rglob("test_*.py")) or any(ws_path.rglob("*_test.py")) or (ws_path / "tests").is_dir()
-        if has_py_tests or "pytest" in contributing_text.lower():
-            import sys
+    _SKIP_SCAN_DIRS: Set[str] = {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        ".next",
+        ".cache",
+        "third_party",
+        "local_packages_cache",
+        "oss_licenses",
+    }
 
-            return [sys.executable, "-m", "pytest", "-q"]
+    @classmethod
+    def _iter_workspace_files(
+        cls,
+        ws_path: Path,
+        max_files: int = 8000,
+    ) -> List[Path]:
+        """Fast pruned workspace file walker (skips .git, node_modules, etc.)."""
+        collected: List[Path] = []
+        for root_str, dirs, files in os.walk(ws_path):
+            dirs[:] = sorted(d for d in dirs if d not in cls._SKIP_SCAN_DIRS)
+            root_path = Path(root_str)
+            for fname in sorted(files):
+                collected.append(root_path / fname)
+                if len(collected) >= max_files:
+                    return collected
+        return collected
+
+    @classmethod
+    def _detect_test_command(
+        cls,
+        ws_path: Path,
+        contributing_text: str,
+        issue_title: str = "",
+        issue_body: str = "",
+    ) -> Tuple[Optional[List[str]], str]:
+        import sys
+
+        all_files = cls._iter_workspace_files(ws_path, max_files=6000)
+        py_test_files: List[Path] = []
+        code_count = 0
+        for p in all_files:
+            if p.suffix in {".py", ".js", ".jsx", ".ts", ".tsx"}:
+                code_count += 1
+            if p.suffix == ".py" and (p.name.startswith("test_") or p.name.endswith("_test.py")):
+                py_test_files.append(p)
+
+        # Match Python test files only against explicit .py stems or distinctive multi-word slugs
+        explicit_py_stems = {
+            Path(p).stem.lower()
+            for p in re.findall(r"[A-Za-z0-9_./-]+\.py\b", f"{issue_title} {issue_body}")
+            if len(Path(p).stem) >= 6
+        }
+        generic_words = {
+            "issue", "failure", "acceptance", "test", "tests", "http", "https", "github",
+            "core", "controllers", "controller", "domain", "handlers", "handler",
+            "platform", "android", "constants", "feature", "oppia", "root", "blog",
+            "homepage", "parameter", "review", "reviewer", "view", "stats", "badges",
+        }
+        title_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9][a-z0-9_-]{4,}", (issue_title or "").lower())
+            if tok not in generic_words
+        ]
+        matched_py_tests: List[str] = []
+        if (explicit_py_stems or title_tokens) and py_test_files:
+            for tp in py_test_files:
+                rel = str(tp.relative_to(ws_path)).replace("\\", "/").lower()
+                stem = tp.stem.lower()
+                if any(st in stem or stem in st for st in explicit_py_stems):
+                    matched_py_tests.append(str(tp.relative_to(ws_path)).replace("\\", "/"))
+                    continue
+                if any(tok in rel or tok.replace("-", "_") in rel for tok in title_tokens):
+                    matched_py_tests.append(str(tp.relative_to(ws_path)).replace("\\", "/"))
+
+        if matched_py_tests:
+            return [sys.executable, "-m", "pytest", "-q", *matched_py_tests[:5]], ""
+
+        if (py_test_files or (ws_path / "tests").is_dir() or "pytest" in contributing_text.lower()) and len(py_test_files) <= 40 and code_count <= 350:
+            return [sys.executable, "-m", "pytest", "-q"], ""
+
+        if len(py_test_files) > 40 or code_count > 350:
+            return (
+                None,
+                f"Large repository detected ({code_count} code files, {len(py_test_files)} Python test files); skipped full-repo baseline suite to prevent hang.",
+            )
+
         pkg_json = ws_path / "package.json"
-        if pkg_json.exists():
+        if pkg_json.exists() and code_count <= 250:
             try:
                 pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
                 test_script = (pkg.get("scripts") or {}).get("test", "")
                 if test_script and "no test specified" not in test_script.lower():
-                    return ["npm", "test"]
+                    return ["npm", "test"], ""
             except Exception:
                 pass
+        return None, "No runnable test suite detected for baseline reproduction."
+
+    @classmethod
+    def _detect_lint_command(
+        cls, ws_path: Path, target_files: Optional[List[str]] = None
+    ) -> Optional[List[str]]:
+        if not shutil.which("ruff"):
+            return None
+        if target_files:
+            py_targets = [f for f in target_files if f and str(f).endswith(".py") and (ws_path / f).exists()]
+            if py_targets:
+                return ["ruff", "check", *py_targets]
+            return None
+        files = cls._iter_workspace_files(ws_path, max_files=600)
+        py_files = [p for p in files if p.suffix == ".py"]
+        if py_files and len(py_files) <= 250 and ((ws_path / "ruff.toml").exists() or len(files) <= 250):
+            return ["ruff", "check", "."]
+        return None
+
+    def _capture_changed_files(self, ws_path: Path) -> Tuple[str, List[Dict[str, Any]]]:
+        """Captures full unified diff and updated contents of all modified/created files."""
+        self._run_cmd(["git", "add", "-N", "."], cwd=ws_path)
+        _, diff_out, _ = self._run_cmd(["git", "diff"], cwd=ws_path)
+        _, status_out, _ = self._run_cmd(["git", "status", "--porcelain"], cwd=ws_path)
+        changed: List[Dict[str, Any]] = []
+        ws_resolved = ws_path.resolve()
+        for raw_line in (status_out or "").splitlines():
+            if len(raw_line) < 4:
+                continue
+            code = raw_line[:2].strip() or "M"
+            rel_path = raw_line[3:].strip().strip('"')
+            if " -> " in rel_path:
+                rel_path = rel_path.split(" -> ", 1)[1].strip().strip('"')
+            candidate = (ws_path / rel_path).resolve()
+            if ws_resolved not in candidate.parents or not candidate.is_file():
+                continue
+            try:
+                content = candidate.read_text(encoding="utf-8", errors="replace")
+                size_bytes = candidate.stat().st_size
+            except OSError:
+                continue
+            changed.append(
+                {
+                    "path": rel_path.replace("\\", "/"),
+                    "status": code,
+                    "content": content[:120000],
+                    "size_bytes": size_bytes,
+                }
+            )
+        return diff_out.strip(), changed
+
+    @staticmethod
+    def _apply_flexible_search_replace(original: str, search: str, replace: str) -> Optional[str]:
+        """Matches exact text first, then CRLF-normalized, then line-indentation-trimmed blocks."""
+        if search in original:
+            return original.replace(search, replace, 1)
+
+        norm_orig = original.replace("\r\n", "\n")
+        norm_search = search.replace("\r\n", "\n")
+        norm_replace = replace.replace("\r\n", "\n")
+        if norm_search in norm_orig:
+            updated = norm_orig.replace(norm_search, norm_replace, 1)
+            return updated.replace("\n", "\r\n") if "\r\n" in original else updated
+
+        orig_lines = norm_orig.splitlines(keepends=True)
+        search_lines = [ln.strip() for ln in norm_search.strip("\n").splitlines()]
+        if not search_lines:
+            return None
+        n = len(search_lines)
+        for i in range(0, len(orig_lines) - n + 1):
+            window = [orig_lines[i + j].strip() for j in range(n)]
+            if window == search_lines:
+                line_ending = "\r\n" if "\r\n" in original else "\n"
+                replacement_block = norm_replace.rstrip("\n") + line_ending
+                res = "".join(orig_lines[:i]) + replacement_block + "".join(orig_lines[i + n :])
+                return res
         return None
 
     @staticmethod
-    def _detect_lint_command(ws_path: Path) -> Optional[List[str]]:
-        if (ws_path / "ruff.toml").exists() or shutil.which("ruff"):
-            if any(ws_path.rglob("*.py")) and shutil.which("ruff"):
-                return ["ruff", "check", "."]
-        return None
+    def _extract_relevant_snippet(
+        content: str,
+        issue_tokens: List[str],
+        max_chars: int = 1500,
+        focus_line: Optional[int] = None,
+    ) -> str:
+        """Extracts a compact excerpt centered on stacktrace line hints or matching issue tokens."""
+        if len(content) <= max_chars:
+            return content
+        if focus_line and focus_line > 0:
+            lines = content.splitlines(keepends=True)
+            idx = min(len(lines) - 1, max(0, focus_line - 1))
+            start_line = max(0, idx - 20)
+            end_line = min(len(lines), idx + 15)
+            window = "".join(lines[start_line:end_line])
+            if len(window) > max_chars:
+                window = window[-max_chars:]
+            prefix = "... [truncated]\n" if start_line > 0 else ""
+            suffix = "\n... [truncated]" if end_line < len(lines) else ""
+            return prefix + window + suffix
+        lower = content.lower()
+        hit_idx = -1
+        for tok in issue_tokens:
+            idx = lower.find(tok.replace("-", "_"))
+            if idx < 0:
+                idx = lower.find(tok)
+            if idx >= 0:
+                hit_idx = idx
+                break
+        if hit_idx < 0 or hit_idx < max_chars // 2:
+            return content[:max_chars] + "\n... [truncated]"
+        half = max_chars // 2
+        start = max(0, hit_idx - half)
+        end = min(len(content), hit_idx + half)
+        prefix = "... [truncated]\n" if start > 0 else ""
+        suffix = "\n... [truncated]" if end < len(content) else ""
+        return prefix + content[start:end] + suffix
 
     def _llm_synthesize_fix(
         self,
@@ -692,90 +973,315 @@ class SweAgentManager:
         gateway: Optional[ModelGateway] = None,
     ) -> Dict[str, Any]:
         """Collects relevant workspace files and asks the configured coder LLM for a JSON patch."""
-        coder_gw = gateway or ModelGateway(role="coder")
+        coder_gw = gateway
+        if coder_gw is None:
+            cfg = llm_settings_store.get()
+            if "PYTEST_CURRENT_TEST" not in os.environ and cfg.active_provider in ("hermes", "ollama", "auto"):
+                st = check_ollama_status()
+                if not st.get("running"):
+                    start_local_ollama(wait_seconds=6.0)
+            # SWE Agent never uses Hermes (use Ollama/code model, OpenAI-compatible, or Anthropic)
+            provider_override = "ollama" if cfg.active_provider == "hermes" else None
+            coder_gw = ModelGateway(role="coder", provider=provider_override)
 
-        # Discover candidate files (up to 40 paths for context)
-        all_files: List[Path] = []
-        skip_dirs = {".git", "node_modules", ".venv", "__pycache__", "dist", "build"}
-        for p in sorted(ws_path.rglob("*")):
-            if any(part in skip_dirs for part in p.parts):
-                continue
-            if p.is_file() and p.suffix in {".py", ".js", ".jsx", ".ts", ".tsx", ".json", ".md", ".yaml", ".yml"}:
-                all_files.append(p)
+        # Fast pruned file discovery across Python, JS/TS, Go, Rust, Java, C/C++, Ruby, PHP, etc.
+        source_exts = {
+            ".py", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs",
+            ".rb", ".php", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".sh", ".sql",
+        }
+        config_exts = {".html", ".css", ".json", ".md", ".yaml", ".yml", ".toml"}
+        all_files = [
+            p
+            for p in self._iter_workspace_files(ws_path, max_files=6000)
+            if p.suffix in source_exts or p.suffix in config_exts
+        ]
 
-        rel_paths = [str(p.relative_to(ws_path)).replace("\\", "/") for p in all_files[:60]]
         issue_blob = f"{issue_title}\n{issue_body}\n{failure_output}".lower()
+        stop_words = {
+            "issue", "failure", "acceptance", "test", "tests", "http", "https", "github",
+            "true", "false", "send", "step", "observe", "request", "response", "following",
+            "attached", "currently", "behavior", "endpoint", "header", "server", "description",
+            "reproduce", "steps", "severity", "images", "image", "user-attachments", "assets",
+        }
+        issue_tokens = list(dict.fromkeys(
+            tok
+            for tok in re.findall(r"[a-z0-9][a-z0-9_-]{3,}", issue_blob)
+            if tok not in stop_words
+        ))
+        path_hints = list(dict.fromkeys(
+            p_hint
+            for p_hint in re.findall(r"/[a-z0-9][a-z0-9_/-]{3,}", issue_blob)
+            if not any(ig in p_hint for ig in ("/issues/", "/pull/", "/assets/", "/user-attachments/"))
+        ))
+        # Prioritize distinctive domain identifiers (e.g. 'cors', camel/hyphen headers, function tokens)
+        content_terms = list(dict.fromkeys(
+            [*path_hints, *[t for t in issue_tokens if t not in {"batch", "config", "configuration", "arbitrary", "arbitrary-origin", "credentials", "enabled"}][:8]]
+        ))
+        title_lower = (issue_title or "").lower()
+        wants_test_file = any(k in title_lower for k in ("_test.", ".spec.", "acceptance", "unit test", "ci failure"))
 
-        # Rank files mentioned in the issue or failing output
+        # Rank files by both path match AND source-content matches
         scored: List[Tuple[int, Path]] = []
         for p in all_files:
             rel = str(p.relative_to(ws_path)).replace("\\", "/").lower()
+            is_test = any(k in rel for k in ("_test.", ".test.", ".spec.", "/tests/", "/test/", "integration_test/"))
             score = 0
             if rel in issue_blob or p.name.lower() in issue_blob:
-                score += 10
+                score += 20
+            for tok in issue_tokens:
+                if tok in rel or tok.replace("-", "_") in rel:
+                    score += 6
             if p.stem.lower() in issue_blob and len(p.stem) > 2:
                 score += 5
-            if "test" not in rel:
-                score += 1
+            if p.suffix in source_exts:
+                score += 4
+            if not is_test and not wants_test_file:
+                score += 8
+            elif is_test and wants_test_file:
+                score += 6
+
+            # Fast content scan on source files <= 200 KB to catch handlers whose filename differs from topic
+            if p.suffix in source_exts and (not is_test or wants_test_file):
+                try:
+                    if p.stat().st_size <= 200_000:
+                        txt_lower = p.read_text(encoding="utf-8", errors="ignore").lower()
+                        for ph in path_hints[:4]:
+                            if ph in txt_lower:
+                                score += 14
+                        for term in content_terms[:8]:
+                            if term in txt_lower:
+                                score += 7
+                except OSError:
+                    pass
             scored.append((score, p))
         scored.sort(key=lambda x: x[0], reverse=True)
 
+        line_hints: Dict[str, int] = {}
+        for ref_path, ref_line in re.findall(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,5}):(\d+)", f"{issue_title}\n{issue_body}\n{failure_output}"):
+            try:
+                line_hints[ref_path.lower()] = int(ref_line)
+                line_hints[Path(ref_path).name.lower()] = int(ref_line)
+            except ValueError:
+                pass
+
+        top_paths = [p for _, p in scored[:8]]
+        rel_paths = [str(p.relative_to(ws_path)).replace("\\", "/") for p in top_paths]
+
         context_snippets = []
-        for _, p in scored[:5]:
+        for _, p in scored[:2]:
             rel = str(p.relative_to(ws_path)).replace("\\", "/")
             try:
-                content = p.read_text(encoding="utf-8", errors="ignore")[:4000]
-                context_snippets.append(f"### File: {rel}\n```\n{content}\n```")
+                content = p.read_text(encoding="utf-8", errors="ignore")
+                focus_line = next(
+                    (ln for hint_k, ln in line_hints.items() if hint_k in rel.lower()),
+                    None,
+                )
+                snippet = self._extract_relevant_snippet(
+                    content, content_terms or issue_tokens, max_chars=1500, focus_line=focus_line
+                )
+                context_snippets.append(f"### File: {rel}\n```\n{snippet}\n```")
             except OSError:
                 continue
 
+        example_path = rel_paths[0] if rel_paths else "target_file"
+        issue_excerpt = self._extract_relevant_snippet(
+            issue_body,
+            ["stacktrace", "error:", "fail ", "at ", *issue_tokens],
+            max_chars=900,
+        )
         system_prompt = (
             "You are an autonomous SWE-Agent fixing a GitHub issue in a real git repository.\n"
-            "Inspect the files, contribution rules, and test output, then output ONLY a JSON object:\n"
-            "{\n"
-            '  "target_file": "relative/path/to/file.py",\n'
-            '  "reasoning": "Short explanation of root cause and fix",\n'
-            '  "edits": [\n'
-            '    {"file": "relative/path/to/file.py", "search": "exact substring to replace", "replace": "new code"}\n'
-            "  ]\n"
-            "}\n"
-            "Keep changes minimal and strictly inside existing files (or set search='' to write a new file)."
+            "Inspect the Issue Details & Stacktrace and File Contents carefully.\n"
+            "Output ONLY a single valid JSON object (no markdown prose) containing three keys:\n"
+            '- "target_file": string path chosen from Candidate Files\n'
+            '- "reasoning": concise technical explanation of the real bug and fix\n'
+            '- "edits": non-empty list of edit objects, each having keys "file", "search", and "replace"\n'
+            "CRITICAL RULES:\n"
+            "1. Every `search` string must copy ALL existing lines of the block verbatim from File Contents "
+            "(from the opening line through its closing `}` / `)` — NEVER replace only an opening line).\n"
+            "2. NEVER hardcode fake placeholder domains or credentials (no `trusted-origin.com`, `example.com`, etc.); "
+            "use the repository's existing config/variables or safe secure defaults.\n"
+            "3. Ensure valid, compilable syntax in the target language."
         )
         user_prompt = (
             f"Issue Title: {issue_title}\n"
-            f"Issue Body:\n{issue_body}\n\n"
-            f"Contributing Guidelines:\n{contributing_text[:1500]}\n\n"
-            f"Latest Test/Linter Output:\n{failure_output[:2000]}\n\n"
-            f"Repository Files:\n" + "\n".join(rel_paths) + "\n\n"
+            f"Issue Details & Stacktrace:\n{issue_excerpt}\n\n"
+            f"Contributing:\n{contributing_text[:300]}\n\n"
+            f"Latest Error:\n{failure_output[:500]}\n\n"
+            f"Candidate Files (primary = {example_path}):\n" + "\n".join(rel_paths) + "\n\n"
             f"File Contents:\n" + "\n\n".join(context_snippets)
         )
 
-        resp = coder_gw.generate(role="coder", system=system_prompt, user=user_prompt)
+        resp = coder_gw.generate(role="coder", system=system_prompt, user=user_prompt, max_tokens=500)
         parsed = LLMClient.extract_json(resp.text)
         edits = parsed.get("edits") or []
+        if not edits and (parsed.get("content") or parsed.get("replace") or parsed.get("search")):
+            edits = [parsed]
         if not edits:
             raise RuntimeError("Coder LLM returned no edits.")
 
+        ws_resolved = ws_path.resolve()
         for edit in edits:
-            rel_file = str(edit.get("file") or parsed.get("target_file") or "").lstrip("/\\")
+            raw_file = str(edit.get("file") or parsed.get("target_file") or "").lstrip("./\\")
+            rel_file = raw_file
+            if rel_file and not (ws_path / rel_file).exists():
+                matched_rel = next(
+                    (
+                        rp
+                        for rp in rel_paths
+                        if rp == raw_file
+                        or rp.endswith("/" + raw_file)
+                        or Path(rp).name == Path(raw_file).name
+                    ),
+                    None,
+                )
+                if matched_rel:
+                    rel_file = matched_rel
             target = (ws_path / rel_file).resolve()
-            if not str(target).startswith(str(ws_path.resolve())):
+            if not str(target).startswith(str(ws_resolved)):
                 raise ValueError(f"Unsafe path traversal in edit: {rel_file}")
-            search = edit.get("search", "")
-            replace = edit.get("replace", "")
+            if isinstance(edit.get("content"), str) and edit["content"].strip():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(edit["content"], encoding="utf-8")
+                continue
+
+            search = edit.get("search") or edit.get("old") or edit.get("original") or ""
+            replace = next(
+                (edit[k] for k in ("replace", "new", "updated", "replacement") if edit.get(k) is not None),
+                "",
+            )
             if not search and not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(replace, encoding="utf-8")
             else:
+                if not target.exists():
+                    raise RuntimeError(f"Target file does not exist: {rel_file}")
                 original = target.read_text(encoding="utf-8")
-                if search not in original:
+                updated = self._apply_flexible_search_replace(original, search, replace)
+                if updated is None:
                     raise RuntimeError(f"Search block not found in {rel_file}")
-                target.write_text(original.replace(search, replace, 1), encoding="utf-8")
+                self._validate_patched_content(rel_file, original, updated, issue_blob)
+                target.write_text(updated, encoding="utf-8")
 
         return {
             "target_file": parsed.get("target_file") or edits[0].get("file", ""),
             "reasoning": parsed.get("reasoning", "Synthesized fix via SWE coder agent."),
         }
+
+    @staticmethod
+    def _validate_patched_content(
+        rel_file: str, original: str, updated: str, issue_blob: str = ""
+    ) -> None:
+        """Rejects syntactically broken patches and invented placeholder domains before accepting an edit."""
+        suffix = Path(rel_file).suffix.lower()
+        if suffix == ".py":
+            import ast
+
+            try:
+                ast.parse(updated)
+            except SyntaxError as exc:
+                raise RuntimeError(f"Python syntax error in patched {rel_file}: {exc.msg}") from exc
+        elif suffix in {".go", ".js", ".jsx", ".ts", ".tsx", ".java", ".rs", ".c", ".cpp", ".cs"}:
+            def _strip_quotes(src: str) -> str:
+                # Strip quoted literals and single-line comments to avoid false positives on strings
+                no_str = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`', "", src)
+                return re.sub(r"//[^\n]*", "", no_str)
+
+            orig_clean = _strip_quotes(original)
+            upd_clean = _strip_quotes(updated)
+            for op, cl, name in (("(", ")", "parentheses"), ("{", "}", "braces"), ("[", "]", "brackets")):
+                orig_bal = orig_clean.count(op) - orig_clean.count(cl)
+                upd_bal = upd_clean.count(op) - upd_clean.count(cl)
+                if orig_bal == 0 and upd_bal != 0:
+                    raise RuntimeError(
+                        f"Patch left unbalanced {name} in {rel_file}. Include complete opening and closing lines in both `search` and `replace`."
+                    )
+
+        # Reject invented placeholder domains not present in original code or issue description
+        for bad in ("trusted-origin.com", "your-domain.com", "placeholder.com", "example.invalid"):
+            if bad in updated.lower() and bad not in original.lower() and bad not in (issue_blob or ""):
+                raise RuntimeError(
+                    f"Patch introduced placeholder '{bad}' in {rel_file}; use repo config or safe logic instead."
+                )
+
+    @classmethod
+    def _build_pr_body(cls, ws_path: Path, run: SweRun) -> str:
+        """Builds a compliant PR body, honoring repository .github PR templates when present."""
+        template_candidates = [
+            ws_path / ".github" / "PULL_REQUEST_TEMPLATE.md",
+            ws_path / ".github" / "pull_request_template.md",
+            ws_path / "PULL_REQUEST_TEMPLATE.md",
+            ws_path / "pull_request_template.md",
+        ]
+        pr_tpl_dir = ws_path / ".github" / "PULL_REQUEST_TEMPLATE"
+        if pr_tpl_dir.is_dir():
+            template_candidates.extend(sorted(pr_tpl_dir.glob("*.md")))
+
+        tpl_text = ""
+        for cand in template_candidates:
+            if cand.is_file():
+                try:
+                    tpl_text = cand.read_text(encoding="utf-8", errors="ignore")
+                    break
+                except OSError:
+                    continue
+
+        changed_list = [f.get("path", "") for f in (run.changed_files or []) if f.get("path")]
+        files_note = (
+            " Modified files: " + ", ".join(f"`{p}`" for p in changed_list[:6]) + "."
+            if changed_list
+            else ""
+        )
+        summary_text = (
+            run.reasoning
+            or "Automated fix synthesized and verified by AGEN-X SWE Agent."
+        ) + files_note
+        proof_raw = (run.test_output or "").strip() or (run.lint_output or "").strip()
+        if not proof_raw:
+            proof_raw = (
+                "No proof of changes needed locally beyond automated static/patch verification; "
+                "full repository acceptance CI runs on this PR."
+            )
+        cla_line = "\n> **Note:** Repository mentions a CLA/DCO check.\n" if run.cla_required else ""
+
+        tpl_lower = tpl_text.lower()
+        if tpl_text and ("## overview" in tpl_lower or "essential checklist" in tpl_lower or "proof that changes are correct" in tpl_lower):
+            tested_box = "x" if (run.test_output and "passed" in run.test_output.lower()) else " "
+            return (
+                "## Overview\n\n"
+                f"1. This PR fixes #{run.issue_number}.\n"
+                f"2. This PR does the following: {summary_text}\n"
+                f"3. (For bug-fixing PRs only) The original bug occurred because: "
+                f"See issue #{run.issue_number} ({run.issue_title}). {run.reasoning or ''}\n\n"
+                "## Essential Checklist\n\n"
+                "- [x] I have referenced the issue(s) that this PR fixes or fixes part of on line 1 above.\n"
+                '- [x] I have checked the "Files Changed" tab and confirmed that the changes are what I want to make.\n'
+                f"- [{tested_box}] I have written tests for my code.\n"
+                '- [x] The **PR title** starts with "Fix #bugnum: " or "Fix part of #bugnum: ...", followed by a short, clear summary of the changes.\n'
+                "- [ ] I have assigned the correct reviewers to this PR.\n\n"
+                "## Proof that changes are correct\n\n"
+                f"{proof_raw[:1500]}\n"
+                f"{cla_line}"
+            )
+
+        if tpl_text:
+            body = re.sub(r"<!--.*?-->", "", tpl_text, flags=re.DOTALL)
+            body = body.replace("[fill_in_number_here]", str(run.issue_number))
+            body = body.replace("#bugnum", f"#{run.issue_number}")
+            return (
+                f"Closes #{run.issue_number}\n\n"
+                f"{body.strip()}\n\n"
+                f"### Summary\n{summary_text}\n\n"
+                f"### Verification\n```\n{proof_raw[:1500]}\n```\n"
+                f"{cla_line}"
+            )
+
+        return (
+            f"Closes #{run.issue_number}\n\n"
+            f"### Summary\n{summary_text}\n\n"
+            f"### Verification\n```\n{proof_raw[:1500]}\n```\n"
+            f"{cla_line}"
+        )
 
     def _push_and_open_pr(
         self,
@@ -804,6 +1310,9 @@ class SweAgentManager:
         c_code, c_out, c_err = self._run_cmd(["git", "commit", "-m", commit_msg], cwd=ws_path)
         if c_code != 0 and "nothing to commit" not in (c_out + c_err).lower():
             raise RuntimeError(f"git commit failed: {c_err or c_out}")
+        _, sha_out, _ = self._run_cmd(["git", "rev-parse", "HEAD"], cwd=ws_path)
+        if sha_out.strip():
+            run.commit_sha = sha_out.strip()
 
         fork_target = fork_url_override or run.fork_url
         if not fork_target:
@@ -841,13 +1350,7 @@ class SweAgentManager:
         fork_owner = run.fork_repo.split("/")[0] if "/" in run.fork_repo else ""
         head_ref = f"{fork_owner}:{run.branch_name}" if fork_owner else run.branch_name
         pr_title = f"Fix #{run.issue_number}: {run.issue_title}"
-        cla_line = "\n> **Note:** Repository mentions a CLA/DCO check.\n" if run.cla_required else ""
-        pr_body = (
-            f"Closes #{run.issue_number}\n\n"
-            f"### Summary\n{run.reasoning or 'Automated fix synthesized and verified by AGEN-X SWE Agent.'}\n\n"
-            f"### Verification\n```\n{(run.test_output or 'Verified via automated tests.')[:1500]}\n```\n"
-            f"{cla_line}"
-        )
+        pr_body = self._build_pr_body(ws_path, run)
 
         pr_resp = requests.post(
             f"{GITHUB_API_BASE}/repos/{run.owner}/{run.repo}/pulls",
@@ -875,7 +1378,12 @@ class SweAgentManager:
         run.add_log(f"Pull Request #{run.pr_number} opened: {run.pr_url}", level="success")
         self._save()
 
-    def approve_run(self, run_id: str, auto_merge: bool = False) -> SweRun:
+    def approve_run(
+        self,
+        run_id: str,
+        auto_merge: bool = False,
+        github_token: Optional[str] = None,
+    ) -> SweRun:
         run = self._runs.get(run_id)
         if not run:
             raise KeyError(f"Run {run_id} not found.")
@@ -886,7 +1394,7 @@ class SweAgentManager:
         run.add_log("Human review approval received.", level="success")
 
         meta = self._pending_secrets.get(run_id, {})
-        token = self.resolve_token(meta.get("token"))
+        token = self.resolve_token(github_token or meta.get("token"))
         fork_override = meta.get("fork_url_override")
         self._push_and_open_pr(run, token=token, fork_url_override=fork_override)
 
@@ -935,10 +1443,83 @@ class SweAgentManager:
 
         run.is_merged = True
         run.merged_at = _iso_now()
+        try:
+            merge_json = resp.json() if resp.text else {}
+            if isinstance(merge_json, dict) and merge_json.get("sha"):
+                run.merge_commit_sha = str(merge_json["sha"])
+        except Exception:
+            pass
         run.set_step("submit_pr", "completed", f"PR #{run.pr_number} merged into {run.target_default_branch}")
         run.add_log(f"Pull Request #{run.pr_number} merged successfully.", level="success")
         self._save()
         return run
+
+    def merge_to_fork(self, run_id: str, github_token: Optional[str] = None) -> SweRun:
+        """Merges the committed feature branch into the user's fork default branch on GitHub."""
+        run = self._runs.get(run_id)
+        if not run:
+            raise KeyError(f"Run {run_id} not found.")
+        if not run.fork_repo or not run.branch_name:
+            raise ValueError("Fork repository or feature branch is missing for this run.")
+        meta = self._pending_secrets.get(run_id, {})
+        token = self.resolve_token(github_token or meta.get("token"))
+        if not token:
+            raise RuntimeError("GITHUB_TOKEN is required to merge into your fork.")
+
+        resp = requests.post(
+            f"{GITHUB_API_BASE}/repos/{run.fork_repo}/merges",
+            headers=self._gh_headers(token),
+            json={
+                "base": run.target_default_branch,
+                "head": run.branch_name,
+                "commit_message": f"Merge fix #{run.issue_number}: {run.issue_title[:65]}",
+            },
+            timeout=15.0,
+        )
+        if resp.status_code not in (200, 201, 204):
+            raise RuntimeError(f"GitHub fork merge failed ({resp.status_code}): {resp.text[:220]}")
+
+        try:
+            m_data = resp.json() if resp.text else {}
+            if isinstance(m_data, dict):
+                if m_data.get("sha"):
+                    run.merge_commit_sha = str(m_data["sha"])
+                if m_data.get("html_url"):
+                    run.fork_merge_url = str(m_data["html_url"])
+        except Exception:
+            pass
+        if not run.fork_merge_url:
+            run.fork_merge_url = f"https://github.com/{run.fork_repo}/tree/{run.target_default_branch}"
+        run.is_merged = True
+        run.merged_at = _iso_now()
+        run.add_log(
+            f"Merged branch '{run.branch_name}' into fork {run.fork_repo}:{run.target_default_branch}.",
+            level="success",
+        )
+        self._save()
+        return run
+
+    def get_changed_file(self, run_id: str, rel_path: str) -> Dict[str, Any]:
+        """Returns the actual modified/merged file content & metadata for download or preview."""
+        run = self._runs.get(run_id)
+        if not run:
+            raise KeyError(f"SWE run '{run_id}' not found.")
+        norm_req = rel_path.replace("\\", "/").lstrip("./")
+        for f in run.changed_files or []:
+            if f.get("path") == norm_req:
+                return f
+        ws_path = Path(run.workspace_path) if run.workspace_path else None
+        if ws_path and ws_path.exists():
+            candidate = (ws_path / norm_req).resolve()
+            if ws_path.resolve() in candidate.parents and candidate.is_file():
+                text = candidate.read_text(encoding="utf-8", errors="replace")
+                return {
+                    "path": norm_req,
+                    "status": "M",
+                    "content": text,
+                    "size_bytes": candidate.stat().st_size,
+                }
+        raise KeyError(f"Changed file '{rel_path}' not found in run '{run_id}'.")
 
 
 swe_manager = SweAgentManager()

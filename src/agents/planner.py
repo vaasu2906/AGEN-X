@@ -69,7 +69,7 @@ Respond with ONLY a JSON object in this exact structure:
 Rules:
 1. Every task must have a unique identifier for "name" (lowercase letters and underscores only, e.g. "compose_email", "send_email").
 2. "depends_on" must only contain exact "name" values of predecessor tasks that must complete first. Use [] if none.
-3. If a recipient email address is provided in the goal or context, extract and use it in "to". Write a complete, professional, courteous email in "body". Never invent or substitute an owner email address.
+3. If a recipient email address is provided in the goal or context, extract and use it in "to". Always compose genuine, thoughtful, full email copy in "subject" and "body" matching the requested tone (e.g., if asked for a good morning wish, leave note, or thank-you message, write the real message text—NEVER echo the raw command string or write robotic "Workflow Goal:" text). Never invent or substitute an owner email address.
 4. Output JSON only. No markdown fences or commentary.
 """
 
@@ -80,16 +80,262 @@ class PlannerError(Exception):
     pass
 
 
-def parse_email_intent(
+def _clean_topic_phrase(goal: str) -> str:
+    """Strips boilerplate imperatives and email addresses to get the natural email topic."""
+    text = _RAW_EMAIL_CANDIDATE.sub("", goal or "")
+    text = re.sub(
+        r"^\s*(?:please\s+)?(?:can you\s+|could you\s+)?(?:write|send|compose|draft|create|email|mail)\s+(?:an?\s+)?(?:email|mail|message|note|msg)?\s*(?:about|regarding|for|to|saying)?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s+(?:to|for)\s*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s{2,}", " ", text).strip(" .,:;-\"'")
+    return text
+
+
+def _topic_noun_phrase(topic: str) -> str:
+    """Converts verb-led prompt topics ('review the resume') into natural noun phrases."""
+    t = (topic or "").strip()
+    if not t:
+        return "an upcoming matter"
+    lower = t.lower()
+    if lower.startswith("review "):
+        obj = t[7:].strip()
+        return f"a review of {obj}" if obj else "a review"
+    if lower.startswith("check "):
+        obj = t[6:].strip()
+        return f"a review of {obj}" if obj else "an update check"
+    if lower.startswith("discuss "):
+        obj = t[8:].strip()
+        return f"discussing {obj}" if obj else "our upcoming discussion"
+    if lower.startswith("share "):
+        obj = t[6:].strip()
+        return f"sharing {obj}" if obj else "sharing an update"
+    if lower.startswith("send "):
+        obj = t[5:].strip()
+        return obj or "the requested details"
+    return t
+
+
+def _recipient_salutation(to_addr: str, sender_name: Optional[str] = None) -> str:
+    """Derives a courteous recipient name from email local-part cleanly."""
+    local = (to_addr or "").split("@", 1)[0]
+    first_from_sender = (
+        sender_name.strip().split()[0]
+        if sender_name and sender_name.strip()
+        else ""
+    )
+    if first_from_sender and len(first_from_sender) >= 2 and local.lower().startswith(first_from_sender.lower()):
+        return f"Dear {first_from_sender.capitalize()},"
+    raw_parts = [re.sub(r"\d+$", "", p) for p in re.split(r"[._-]+", local)]
+    parts = [p for p in raw_parts if p.isalpha() and len(p) >= 2]
+    if parts and parts[0].lower() not in {"info", "support", "admin", "hello", "contact", "noreply", "sales", "hr", "team"}:
+        return f"Dear {parts[0].capitalize()},"
+    return "Hello,"
+
+
+def _compose_natural_fallback(
+    goal: str,
+    explicit_subject: str = "",
+    to_addr: str = "",
+    sender_name: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Produces full-fledged, multi-paragraph formatted subject and body without echoing raw commands."""
+    g_low = (goal or "").lower()
+    topic = _clean_topic_phrase(goal)
+    salutation = _recipient_salutation(to_addr, sender_name=sender_name)
+    sign_name = sender_name.strip() if sender_name and sender_name.strip() else "AGEN-X User"
+
+    if "good morning" in g_low:
+        subj = explicit_subject or "Good Morning — Wishing You a Wonderful Day Ahead!"
+        greeting = salutation.replace("Hello,", "Good morning,")
+        body = (
+            f"{greeting}\n\n"
+            "I hope this message finds you well and brings a bright, energizing start to your morning. "
+            "Wishing you a calm, focused, and rewarding day ahead filled with positive energy and productive moments.\n\n"
+            "Please take a moment to enjoy your morning, and may everything on your schedule today unfold smoothly and successfully.\n\n"
+            "Looking forward to staying in touch.\n\n"
+            f"Warm regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if "good afternoon" in g_low:
+        subj = explicit_subject or "Good Afternoon — Hope Your Day Is Going Great!"
+        body = (
+            f"{salutation}\n\n"
+            "Wishing you a pleasant and productive afternoon! I hope your day has been going smoothly so far "
+            "and that the remainder of your afternoon brings steady progress and good cheer.\n\n"
+            "Please feel free to reach out whenever you have a moment to connect.\n\n"
+            f"Warm regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if "good evening" in g_low or "good night" in g_low:
+        is_night = "good night" in g_low
+        subj = explicit_subject or (
+            "Good Night — Wishing You a Peaceful Rest"
+            if is_night
+            else "Good Evening — Hope You Had a Great Day!"
+        )
+        body = (
+            f"{salutation}\n\n"
+            + (
+                "As the day winds down, I wanted to wish you a peaceful evening and a restful night's sleep ahead. "
+                "Hope you get plenty of time to unwind and recharge for a great day tomorrow.\n\n"
+                if is_night
+                else "I hope you've had a fulfilling and productive day and are now able to unwind and enjoy a relaxing evening ahead.\n\n"
+            )
+            + "Wishing you all the best.\n\n"
+            + f"Warm regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if any(k in g_low for k in ("resume", "cv", "curriculum vitae", "portfolio")):
+        subj = explicit_subject or "Request for Resume Review and Feedback"
+        body = (
+            f"{salutation}\n\n"
+            "I hope you are doing well. I am reaching out to kindly ask if you might have a few minutes to review my resume and share your thoughts.\n\n"
+            "In particular, I would deeply appreciate your feedback on the overall structure, clarity of project descriptions, technical skills alignment, "
+            "and any suggestions for highlighting measurable impact more effectively. Please feel free to comment on anything that could be tightened or strengthened.\n\n"
+            "I have attached the latest version (or can share any additional context needed) at your convenience. "
+            "Thank you very much in advance for your time, guidance, and candid feedback.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if any(k in g_low for k in ("meeting", "schedule", "interview", "call", "sync", "appointment")):
+        subj = explicit_subject or "Scheduling a Discussion — Request for Availability"
+        noun = _topic_noun_phrase(topic)
+        body = (
+            f"{salutation}\n\n"
+            f"I hope you are having a great week. I am writing to coordinate a brief meeting regarding {noun}.\n\n"
+            "During our conversation, I would like to walk through the key priorities, align on next steps, and address any open questions you may have "
+            "so we can move forward smoothly.\n\n"
+            "Could you please share a couple of time slots that work well for you over the coming days? I am happy to adjust to your schedule.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if any(k in g_low for k in ("follow up", "follow-up", "followup", "reminder")):
+        subj = explicit_subject or "Friendly Follow-Up & Next Steps"
+        noun = _topic_noun_phrase(topic)
+        body = (
+            f"{salutation}\n\n"
+            f"I hope this email finds you well. I wanted to follow up politely regarding {noun} and check in on the current status.\n\n"
+            "Please let me know if any additional details, clarifications, or supporting materials from my end would be helpful at this stage.\n\n"
+            "Thank you for your time and looking forward to hearing from you.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if "happy birthday" in g_low or "birthday" in g_low:
+        subj = explicit_subject or "Happy Birthday — Best Wishes for the Year Ahead!"
+        body = (
+            f"{salutation}\n\n"
+            "Wishing you a very Happy Birthday! May the year ahead bring you wonderful health, joy, "
+            "and continued success in everything you pursue.\n\n"
+            "I hope you have a memorable celebration surrounded by the people who matter most.\n\n"
+            f"Best wishes,\n{sign_name}"
+        )
+        return subj, body
+
+    if "thank you" in g_low or "thanks" in g_low:
+        subj = explicit_subject or "Thank You Very Much!"
+        detail = f" for {topic}" if topic and "thank" not in topic.lower() else ""
+        body = (
+            f"{salutation}\n\n"
+            f"I wanted to send a heartfelt note to say thank you{detail}. "
+            "Your time, generosity, and support truly made a meaningful difference and are deeply appreciated.\n\n"
+            "Please don't hesitate to reach out whenever I can return the favor.\n\n"
+            f"Warm regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if any(k in g_low for k in ("sorry", "apolog")):
+        subj = explicit_subject or "Sincere Apologies"
+        noun = _topic_noun_phrase(topic)
+        body = (
+            f"{salutation}\n\n"
+            f"I am writing to offer my sincere apologies regarding {noun}. "
+            "I truly value your time and patience, and I regret any inconvenience this may have caused.\n\n"
+            "Please let me know if there is anything I can do right away to address your concerns and make this right.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if any(k in g_low for k in ("leave", "sick", "day off")):
+        subj = explicit_subject or "Request for Leave"
+        body = (
+            f"{salutation}\n\n"
+            "I am writing to kindly request leave for today due to personal/health reasons. "
+            "I have reviewed my active tasks and ensured all urgent deliverables are either completed or smoothly handed over.\n\n"
+            "I will remain reachable on phone or email for anything time-critical and will resume full duties promptly upon my return. "
+            "Thank you for your understanding and support.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if "invoice" in g_low:
+        subj = explicit_subject or "Invoice Processing & Status Update"
+        body = (
+            f"{salutation}\n\n"
+            "I hope you are doing well. Please find the latest update regarding the pending invoice records for your review.\n\n"
+            "Kindly review the figures and let us know if you require a detailed breakdown, payment confirmation, or any supporting documentation.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if "crm" in g_low or "client" in g_low or "onboard" in g_low:
+        subj = explicit_subject or "Client & CRM Update"
+        body = (
+            f"{salutation}\n\n"
+            "I hope your week is going well. I am writing to share that the relevant client and CRM records have been reviewed and updated.\n\n"
+            "Please let me know if you need any further adjustments or would like to schedule a quick sync on next steps.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if "compil" in g_low:
+        subj = explicit_subject or "Project Build & Compilation Verification Report"
+        body = (
+            f"{salutation}\n\n"
+            "I am pleased to share that the project build and automated verification suite have completed cleanly with zero errors.\n\n"
+            "All updated modules are ready for review and deployment. Please let me know if you would like the full build logs or metrics.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    if "report" in g_low:
+        subj = explicit_subject or "Summary Report & Status Update"
+        noun = _topic_noun_phrase(topic)
+        body = (
+            f"{salutation}\n\n"
+            f"I hope you are doing well. Please find the latest summary report regarding {noun}.\n\n"
+            "Everything has been consolidated for your review, and I would be glad to walk through any findings or prepare additional analysis if needed.\n\n"
+            f"Best regards,\n{sign_name}"
+        )
+        return subj, body
+
+    noun = _topic_noun_phrase(topic)
+    raw_subj = topic.rstrip(".!?").title() if topic else "Follow-Up & Update"
+    subj = explicit_subject or (raw_subj[:72] if len(raw_subj) >= 3 else "Follow-Up & Update")
+    body = (
+        f"{salutation}\n\n"
+        f"I hope this email finds you well. I am writing to follow up on {noun} and share the details for your consideration.\n\n"
+        "If helpful, I would greatly appreciate your feedback and perspective so we can align on any updates, priorities, or next steps moving forward.\n\n"
+        "Thank you very much for your time, and please feel free to reply whenever it is convenient for you.\n\n"
+        f"Best regards,\n{sign_name}"
+    )
+    return subj, body
+
+
+def _extract_email_parts(
     goal: str,
     default_recipient: Optional[str] = None,
-) -> Tuple[str, str, str]:
-    """Extracts recipient ('to'), subject, and body from a natural-language goal.
-
-    Uses `default_recipient` (from the caller/authenticated user) only when no
-    email address appears in `goal`. Never falls back to any hardcoded owner or
-    SMTP sender account.
-    """
+    sender_name: Optional[str] = None,
+) -> Tuple[str, str, str, bool]:
+    """Returns (to_addr, subject, body, has_explicit_body)."""
     g = goal.strip()
 
     # 1. Recipient extraction (clean trailing punctuation like '.' or ',')
@@ -110,6 +356,7 @@ def parse_email_intent(
 
     subject = ""
     body = ""
+    has_explicit_body = False
 
     # 2. Combined "subject ... body ..." pattern
     explicit_match = re.search(
@@ -120,6 +367,7 @@ def parse_email_intent(
     if explicit_match:
         subject = explicit_match.group(1).strip()
         body = explicit_match.group(2).strip().strip("\"'")
+        has_explicit_body = bool(body)
     else:
         subj_match = re.search(
             r"(?:subject|regarding|about|re:)\s*[:=\-]?\s*[\"']?([^\"'\n\.,;]+(?: [^\"'\n\.,;]+){0,6})[\"']?",
@@ -132,40 +380,92 @@ def parse_email_intent(
                 subject = cand
 
         body_match = re.search(
-            r"(?:body|message|content|saying|text)\s*[:=\-]?\s*[\"']?(.+?)[\"']?$",
+            r"(?:with\s+)?(?:body|message|content|saying|text)\s*[:=]\s*[\"']?(.+?)[\"']?$",
             g,
             re.IGNORECASE | re.DOTALL,
         )
+        if not body_match:
+            # Explicit phrases like "with body ..." or "saying ..." (not bare "write good morning message to x")
+            body_match = re.search(
+                r"(?:(?:with|and)\s+(?:body|content|text)|saying)\s+[\"']?(.+?)[\"']?$",
+                g,
+                re.IGNORECASE | re.DOTALL,
+            )
         if body_match:
             body = body_match.group(1).strip().strip("\"'")
-
-    if not subject:
-        lower_g = g.lower()
-        if "invoice" in lower_g:
-            subject = "Invoice Processing Update"
-        elif "crm" in lower_g or "client" in lower_g or "onboard" in lower_g:
-            subject = "Client Onboarding & CRM Update"
-        elif "compil" in lower_g:
-            subject = "Successful Compilation of the Project"
-        elif "report" in lower_g:
-            subject = "Automated System Report"
-        else:
-            clean_goal = re.sub(r"(?i)send (?:an )?email (?:to )?\S+", "", g).strip()
-            subject = f"Notification: {clean_goal[:45]}" if clean_goal else "Automated Notification"
+            has_explicit_body = bool(body)
 
     subject = subject.strip(" :-\"'")
-    if not subject:
-        subject = "AGEN-X Automated Notification"
-
     if not body:
-        body = (
-            f"Hello,\n\n"
-            f"This is an automated message triggered by AGEN-X.\n\n"
-            f"Workflow Goal: {g}\n\n"
-            f"Status: Executed successfully. All system contracts and checks passed.\n\n"
-            f"Best regards,\n"
-            f"AGEN-X Automation"
+        fallback_subj, fallback_body = _compose_natural_fallback(
+            g, explicit_subject=subject, to_addr=to_addr, sender_name=sender_name
         )
+        if not subject:
+            subject = fallback_subj
+        body = fallback_body
+    elif not subject:
+        fallback_subj, _ = _compose_natural_fallback(
+            g, explicit_subject="", to_addr=to_addr, sender_name=sender_name
+        )
+        subject = fallback_subj
+
+    return to_addr, subject, body, has_explicit_body
+
+
+def parse_email_intent(
+    goal: str,
+    default_recipient: Optional[str] = None,
+    sender_name: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Extracts recipient ('to'), subject, and natural email body from a prompt.
+
+    Uses `default_recipient` (from the caller/authenticated user) only when no
+    email address appears in `goal`. Never falls back to any hardcoded owner or
+    SMTP sender account.
+    """
+    to_addr, subject, body, _ = _extract_email_parts(
+        goal, default_recipient=default_recipient, sender_name=sender_name
+    )
+    return to_addr, subject, body
+
+
+def compose_email_with_llm(
+    goal: str,
+    default_recipient: Optional[str] = None,
+    gateway: Optional[Any] = None,
+    sender_name: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Uses local Hermes / Planner LLM to draft full-fledged formatted email copy, with natural fallback if offline."""
+    to_addr, subject, body, has_explicit_body = _extract_email_parts(
+        goal, default_recipient=default_recipient, sender_name=sender_name
+    )
+    if has_explicit_body:
+        return to_addr, subject, body
+
+    gw = gateway or ModelGateway(role="planner")
+    sign_off = sender_name.strip() if sender_name and sender_name.strip() else "AGEN-X Assistant"
+    system_prompt = (
+        "You are an expert email writer. Draft a full-fledged, well-formatted, ready-to-send email that fulfills the user's request.\n"
+        "Strict rules:\n"
+        "- Include a concise, fitting email Subject line.\n"
+        "- Format the Body properly with: (1) a courteous greeting/salutation, (2) 2–3 clear well-written paragraphs appropriate to the tone, and (3) a polite closing & sign-off.\n"
+        "- NEVER repeat or echo the user's command words (never write 'Workflow Goal:' or 'This is an automated message').\n"
+        "- Respond ONLY with one JSON object: {\"subject\": \"...\", \"body\": \"...\"}"
+    )
+    user_prompt = (
+        f"Instruction: {goal}\n"
+        f"Recipient: {to_addr or 'unspecified'}\n"
+        f"Suggested sign-off name if helpful: {sign_off}"
+    )
+    try:
+        resp = gw.complete(system=system_prompt, user=user_prompt, max_tokens=500, temperature=0.5)
+        parsed = gw.extract_json(resp.text)
+        llm_subj = str(parsed.get("subject") or "").strip()
+        llm_body = str(parsed.get("body") or "").strip()
+        if llm_subj and llm_body:
+            return to_addr, llm_subj, llm_body
+    except Exception:
+        pass
 
     return to_addr, subject, body
 
@@ -195,7 +495,8 @@ class PlannerAgent(BaseAgent):
                 "Planner LLM decomposition failed or produced invalid graph: %s. Using deterministic fallback.",
                 e,
             )
-            spec = self._decompose_fallback(goal, context=context)
+            llm_reachable = "no reachable model" not in str(e).lower() and "unavailable" not in type(e).__name__.lower()
+            spec = self._decompose_fallback(goal, context=context, use_llm_composer=llm_reachable)
             graph = self._build_graph(goal, spec)
             graph.validate()
             return graph
@@ -204,10 +505,12 @@ class PlannerAgent(BaseAgent):
         self, goal: str, context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         ctx_lines = [f"Business goal: {goal}"]
-        if context and context.get("recipient_email"):
-            ctx_lines.append(
-                f"Default recipient email (use if no recipient email is stated in the goal): {context['recipient_email']}"
-            )
+        if context:
+            default_rec = context.get("recipient_email") or context.get("user_email")
+            if default_rec:
+                ctx_lines.append(
+                    f"Default recipient email (use ONLY if no recipient email is stated in the goal): {default_rec}"
+                )
         response = self.llm_client.complete(
             system=PLANNER_SYSTEM_PROMPT,
             user="\n".join(ctx_lines),
@@ -222,7 +525,10 @@ class PlannerAgent(BaseAgent):
         return spec
 
     def _decompose_fallback(
-        self, goal: str, context: Optional[Dict[str, Any]] = None
+        self,
+        goal: str,
+        context: Optional[Dict[str, Any]] = None,
+        use_llm_composer: bool = False,
     ) -> Dict[str, Any]:
         """Keyword-driven decomposition used when no LLM is configured."""
         g = goal.lower()
@@ -246,9 +552,19 @@ class PlannerAgent(BaseAgent):
             k in g for k in ("extract", "parse ", "pull out", "pull the ", "scrape")
         )
 
-        to_addr, email_subject, email_body = parse_email_intent(
-            goal, default_recipient=default_recipient
-        )
+        if use_llm_composer and uses_email:
+            to_addr, email_subject, email_body = compose_email_with_llm(
+                goal,
+                default_recipient=default_recipient,
+                gateway=self.llm_client,
+                sender_name=(context or {}).get("user_name"),
+            )
+        else:
+            to_addr, email_subject, email_body = parse_email_intent(
+                goal,
+                default_recipient=default_recipient,
+                sender_name=(context or {}).get("user_name"),
+            )
 
         # Case 1: Pure Email Workflow
         if uses_email and not (uses_invoice or uses_crm or uses_coder or uses_extractor):

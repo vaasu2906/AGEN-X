@@ -39,6 +39,29 @@ export default function SettingsPage() {
   const [testing, setTesting] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
   const [testResult, setTestResult] = useState(null)
+  const [ollamaStatus, setOllamaStatus] = useState(null)
+  const [startingOllama, setStartingOllama] = useState(false)
+
+  async function refreshOllamaStatus() {
+    try {
+      const st = await api.getOllamaStatus()
+      setOllamaStatus(st)
+    } catch {
+      /* offline */
+    }
+  }
+
+  async function handleStartOllama() {
+    setStartingOllama(true)
+    try {
+      const st = await api.startOllama()
+      setOllamaStatus(st)
+    } catch (err) {
+      setOllamaStatus({ running: false, error: err?.message || 'Failed to start Ollama.' })
+    } finally {
+      setStartingOllama(false)
+    }
+  }
 
   useEffect(() => {
     async function load() {
@@ -69,6 +92,7 @@ export default function SettingsPage() {
           hermes: cfg.has_hermes_key,
           anthropic: cfg.has_anthropic_key,
         })
+        refreshOllamaStatus()
       } catch {
         /* offline */
       }
@@ -125,6 +149,52 @@ export default function SettingsPage() {
         <p className="mt-2 text-sm text-[#85867f]">
           Switch between Hermes, Ollama, vLLM, OpenAI-compatible endpoints, or Anthropic without modifying code. API keys stay strictly in environment variables or session memory.
         </p>
+      </div>
+
+      {/* Live Local Ollama Status */}
+      <div className="mb-6 flex flex-col justify-between gap-3 rounded-2xl border border-line bg-[#141512] p-4 sm:flex-row sm:items-center">
+        <div>
+          <div className="flex items-center gap-2 text-xs font-semibold text-[#eee]">
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${
+                ollamaStatus?.running ? 'bg-lime' : 'bg-red-400'
+              }`}
+            />
+            <span>
+              Local Ollama:{' '}
+              {ollamaStatus == null
+                ? 'Checking...'
+                : ollamaStatus.running
+                  ? `Running (${(ollamaStatus.models || []).slice(0, 3).join(', ') || 'no models pulled'})`
+                  : 'Not Running (127.0.0.1:11434)'}
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] text-[#85867f]">
+            Check manually in terminal: <code className="text-[#d1d1ca]">ollama list</code> or <code className="text-[#d1d1ca]">http://127.0.0.1:11434/api/tags</code>
+          </p>
+          {ollamaStatus?.error && !ollamaStatus?.running && (
+            <p className="mt-1 text-[11px] text-amber-300">{ollamaStatus.error}</p>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={refreshOllamaStatus}
+            className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-[#d1d1ca] hover:bg-white/[.04]"
+          >
+            Refresh
+          </button>
+          {!ollamaStatus?.running && (
+            <button
+              type="button"
+              disabled={startingOllama}
+              onClick={handleStartOllama}
+              className="rounded-lg bg-lime px-3 py-1.5 text-xs font-semibold text-black hover:bg-lime/90 disabled:opacity-50"
+            >
+              {startingOllama ? 'Starting...' : 'Start Ollama'}
+            </button>
+          )}
+        </div>
       </div>
 
       <form onSubmit={handleSave} className="space-y-6 rounded-2xl border border-line bg-[#141512] p-6">

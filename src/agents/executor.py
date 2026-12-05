@@ -9,7 +9,7 @@ can consume records discovered dynamically by prior steps.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 from src.agents.base import BaseAgent
 from src.orchestrator.graph import Task, TaskGraph, TaskStatus
@@ -78,8 +78,8 @@ class ExecutorAgent(BaseAgent):
     def register_tool(self, name: str, fn: ToolFn) -> None:
         self.tools[name] = fn
 
-    def run(self, graph: TaskGraph) -> TaskGraph:
-        return self.run_graph(graph)
+    def run(self, graph: TaskGraph, pause_on_tools: Optional[Set[str]] = None) -> TaskGraph:
+        return self.run_graph(graph, pause_on_tools=pause_on_tools)
 
     def run_task(self, task: Task, resolved_args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         task.attempts += 1
@@ -93,20 +93,32 @@ class ExecutorAgent(BaseAgent):
         args = resolved_args if resolved_args is not None else task.tool_args
         return tool(args)
 
-    def run_graph(self, graph: TaskGraph) -> TaskGraph:
+    def run_graph(
+        self, graph: TaskGraph, pause_on_tools: Optional[Set[str]] = None
+    ) -> TaskGraph:
         graph.validate()
         tasks_by_name: Dict[str, Task] = {t.name: t for t in graph.tasks.values()}
 
         for task in graph.topological_order():
+            if task.status == TaskStatus.SUCCEEDED:
+                continue
             deps = [graph.get(d) for d in task.depends_on]
             if any(d.status == TaskStatus.FAILED for d in deps):
                 task.status = TaskStatus.SKIPPED
                 continue
+            if any(d.status != TaskStatus.SUCCEEDED for d in deps):
+                continue
+
+            resolved_args = _resolve_args(task.tool_args, tasks_by_name)
+            if isinstance(resolved_args, dict):
+                task.tool_args = resolved_args
+
+            if pause_on_tools and task.tool_name in pause_on_tools:
+                task.status = TaskStatus.READY
+                return graph
+
             task.status = TaskStatus.RUNNING
             try:
-                resolved_args = _resolve_args(task.tool_args, tasks_by_name)
-                if isinstance(resolved_args, dict):
-                    task.tool_args = resolved_args
                 task.result = self.run_task(task, resolved_args=resolved_args)
                 task.status = TaskStatus.SUCCEEDED
             except Exception as e:  # noqa: BLE001
