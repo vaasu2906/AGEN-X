@@ -136,3 +136,6 @@ class TestPluggableLLMProviders:
         parsed = LLMClient.extract_json(raw)
         assert parsed["target_file"] == "app.py"
         assert parsed["edits"][0]["replace"] == "b"
+
+        trailing_comma = '{"target_file": "app.py", "edits": [{"file": "app.py", "search": "a", "replace": "b",},],}'
+        assert LLMClient.extract_json(trailing_comma)["target_file"] == "app.py"

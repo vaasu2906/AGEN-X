@@ -455,3 +455,28 @@ class TestSweAgentManager:
         # Clean balanced replacement passes
         clean = "func setup() {\n\tc := cors.New(cors.Options{\n\t\tAllowCredentials: false,\n\t})\n}\n"
         SweAgentManager._validate_patched_content("gateway/handle_lifecycle.go", orig, clean, "")
+
+        # Chained call corruption like ])([ is rejected even when paren counts stay balanced
+        ts_orig = "await expectRow([\n  null,\n]);\n"
+        ts_bad = "await expectRow([\n  null\n])([\n  null,\n]);\n"
+        with pytest.raises(RuntimeError, match="invalid syntax sequence"):
+            SweAgentManager._validate_patched_content("spec.ts", ts_orig, ts_bad, "")
+
+    def test_frontend_ts_issue_does_not_match_unrelated_python_tests(self, tmp_path):
+        ws = tmp_path / "oppia_like"
+        ws.mkdir()
+        (ws / ".git").mkdir()
+        jobs_dir = ws / "core" / "jobs"
+        jobs_dir.mkdir(parents=True)
+        (jobs_dir / "exploration_sync_test.py").write_text("import filetype\ndef test_x(): pass\n", encoding="utf-8")
+        (ws / "tests").mkdir()
+        for i in range(45):
+            (ws / "tests" / f"test_x_{i}.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+
+        cmd, _ = SweAgentManager._detect_test_command(
+            ws,
+            "",
+            issue_title="[BUG]: Exploration completion rate pie chart never renders",
+            issue_body="pie-chart.component.ts fails in Angular stats tab.",
+        )
+        assert cmd is None

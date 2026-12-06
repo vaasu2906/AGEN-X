@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -71,19 +72,20 @@ class LLMClient:
             raise ValueError("No JSON object found in empty model output.")
 
         decoder = json.JSONDecoder(strict=False)
-        pos = 0
         last_err: Optional[Exception] = None
-        while True:
-            start = cleaned.find("{", pos)
-            if start == -1:
-                break
-            try:
-                obj, _ = decoder.raw_decode(cleaned, start)
-                if isinstance(obj, dict):
-                    return obj
-            except json.JSONDecodeError as exc:
-                last_err = exc
-            pos = start + 1
+        for candidate in (cleaned, re.sub(r",(\s*[}\]])", r"\1", cleaned)):
+            pos = 0
+            while True:
+                start = candidate.find("{", pos)
+                if start == -1:
+                    break
+                try:
+                    obj, _ = decoder.raw_decode(candidate, start)
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError as exc:
+                    last_err = exc
+                pos = start + 1
 
         if last_err is not None:
             raise last_err

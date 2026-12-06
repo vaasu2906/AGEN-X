@@ -603,7 +603,23 @@ class SweAgentManager:
                 t_code, t_out, t_err = self._run_cmd(test_cmd, cwd=ws_path, timeout=90, secrets=secrets)
                 baseline_output = f"{t_out}\n{t_err}".strip()
                 baseline_test_ok = t_code == 0
-                if not baseline_test_ok:
+                missing_mod_match = re.search(r"No module named ['\"]([A-Za-z0-9_.-]+)['\"]", baseline_output)
+                is_missing_external_dep = (
+                    not baseline_test_ok
+                    and missing_mod_match is not None
+                    and ("collected 0 items" in baseline_output or "ImportError while importing test module" in baseline_output)
+                    and not (ws_path / missing_mod_match.group(1).split(".")[0]).exists()
+                )
+                if is_missing_external_dep:
+                    dep_name = missing_mod_match.group(1)
+                    run.add_log(
+                        f"Baseline pytest skipped: target repo dependency '{dep_name}' is not installed in local environment.",
+                        level="info",
+                    )
+                    test_cmd = None
+                    baseline_output = ""
+                    baseline_test_ok = True
+                elif not baseline_test_ok:
                     run.add_log("Baseline test suite reproduced failing tests (expected before fix).", level="warning")
                 else:
                     run.add_log("Baseline tests currently pass; analyzing issue description to synthesize fix.", level="info")
@@ -798,16 +814,20 @@ class SweAgentManager:
                 py_test_files.append(p)
 
         # Match Python test files only against explicit .py stems or distinctive multi-word slugs
+        issue_all = f"{issue_title} {issue_body}"
         explicit_py_stems = {
             Path(p).stem.lower()
-            for p in re.findall(r"[A-Za-z0-9_./-]+\.py\b", f"{issue_title} {issue_body}")
+            for p in re.findall(r"[A-Za-z0-9_./-]+\.py\b", issue_all)
             if len(Path(p).stem) >= 6
         }
+        has_explicit_js_ts = bool(re.search(r"[A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|html)\b", issue_all))
         generic_words = {
             "issue", "failure", "acceptance", "test", "tests", "http", "https", "github",
             "core", "controllers", "controller", "domain", "handlers", "handler",
             "platform", "android", "constants", "feature", "oppia", "root", "blog",
             "homepage", "parameter", "review", "reviewer", "view", "stats", "badges",
+            "exploration", "template", "templates", "completion", "chart", "version",
+            "available", "implementation", "command", "bowtie",
         }
         title_tokens = [
             tok
@@ -815,7 +835,7 @@ class SweAgentManager:
             if tok not in generic_words
         ]
         matched_py_tests: List[str] = []
-        if (explicit_py_stems or title_tokens) and py_test_files:
+        if (explicit_py_stems or (title_tokens and not has_explicit_js_ts)) and py_test_files:
             for tp in py_test_files:
                 rel = str(tp.relative_to(ws_path)).replace("\\", "/").lower()
                 stem = tp.stem.lower()
@@ -1039,6 +1059,8 @@ class SweAgentManager:
                 score += 8
             elif is_test and wants_test_file:
                 score += 6
+            if p.name in {"__init__.py", "__main__.py"} and p.name not in issue_blob:
+                score -= 10
 
             # Fast content scan on source files <= 200 KB to catch handlers whose filename differs from topic
             if p.suffix in source_exts and (not is_test or wants_test_file):
@@ -1068,7 +1090,7 @@ class SweAgentManager:
         rel_paths = [str(p.relative_to(ws_path)).replace("\\", "/") for p in top_paths]
 
         context_snippets = []
-        for _, p in scored[:2]:
+        for idx, (_, p) in enumerate(scored[:2]):
             rel = str(p.relative_to(ws_path)).replace("\\", "/")
             try:
                 content = p.read_text(encoding="utf-8", errors="ignore")
@@ -1077,7 +1099,10 @@ class SweAgentManager:
                     None,
                 )
                 snippet = self._extract_relevant_snippet(
-                    content, content_terms or issue_tokens, max_chars=1500, focus_line=focus_line
+                    content,
+                    content_terms or issue_tokens,
+                    max_chars=3600 if idx == 0 else 1200,
+                    focus_line=focus_line,
                 )
                 context_snippets.append(f"### File: {rel}\n```\n{snippet}\n```")
             except OSError:
@@ -1112,7 +1137,7 @@ class SweAgentManager:
             f"File Contents:\n" + "\n\n".join(context_snippets)
         )
 
-        resp = coder_gw.generate(role="coder", system=system_prompt, user=user_prompt, max_tokens=500)
+        resp = coder_gw.generate(role="coder", system=system_prompt, user=user_prompt, max_tokens=800)
         parsed = LLMClient.extract_json(resp.text)
         edits = parsed.get("edits") or []
         if not edits and (parsed.get("content") or parsed.get("replace") or parsed.get("search")):
@@ -1160,7 +1185,10 @@ class SweAgentManager:
                 updated = self._apply_flexible_search_replace(original, search, replace)
                 if updated is None:
                     raise RuntimeError(f"Search block not found in {rel_file}")
-                self._validate_patched_content(rel_file, original, updated, issue_blob)
+                if updated == original:
+                    raise RuntimeError(f"Patch made no changes to {rel_file}; provide a non-identical replacement.")
+                raw_issue_blob = f"{issue_title}\n{issue_body}".lower()
+                self._validate_patched_content(rel_file, original, updated, raw_issue_blob)
                 target.write_text(updated, encoding="utf-8")
 
         return {
@@ -1183,9 +1211,11 @@ class SweAgentManager:
                 raise RuntimeError(f"Python syntax error in patched {rel_file}: {exc.msg}") from exc
         elif suffix in {".go", ".js", ".jsx", ".ts", ".tsx", ".java", ".rs", ".c", ".cpp", ".cs"}:
             def _strip_quotes(src: str) -> str:
-                # Strip quoted literals and single-line comments to avoid false positives on strings
-                no_str = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`', "", src)
-                return re.sub(r"//[^\n]*", "", no_str)
+                # Single-pass alternation so apostrophes/quotes inside comments never swallow subsequent code
+                pattern = re.compile(
+                    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`'
+                )
+                return pattern.sub("", src)
 
             orig_clean = _strip_quotes(original)
             upd_clean = _strip_quotes(updated)
@@ -1196,9 +1226,20 @@ class SweAgentManager:
                     raise RuntimeError(
                         f"Patch left unbalanced {name} in {rel_file}. Include complete opening and closing lines in both `search` and `replace`."
                     )
+            for broken_seq in ("])([", "})({", "&& require.Equal"):
+                if broken_seq in upd_clean and broken_seq not in orig_clean:
+                    raise RuntimeError(
+                        f"Patch introduced invalid syntax sequence '{broken_seq}' in {rel_file}."
+                    )
 
         # Reject invented placeholder domains not present in original code or issue description
-        for bad in ("trusted-origin.com", "your-domain.com", "placeholder.com", "example.invalid"):
+        for bad in (
+            "trusted-origin.com",
+            "your-domain.com",
+            "placeholder.com",
+            "example.invalid",
+            "allowed-origin.com",
+        ):
             if bad in updated.lower() and bad not in original.lower() and bad not in (issue_blob or ""):
                 raise RuntimeError(
                     f"Patch introduced placeholder '{bad}' in {rel_file}; use repo config or safe logic instead."

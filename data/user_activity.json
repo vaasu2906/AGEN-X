@@ -1267,5 +1267,109 @@
       "run_id": "6e76b0524423",
       "to": "vasusinghal2906@gmail.com"
     }
+  },
+  {
+    "id": "act_eb114fd877",
+    "timestamp": "2026-12-05T16:10:42.501548+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/refinedev/refine/issues/7645",
+    "status": "running",
+    "details": {
+      "run_id": "swe_e53eeb63"
+    }
+  },
+  {
+    "id": "act_2e54b1e405",
+    "timestamp": "2026-12-05T16:45:47.436188+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/oppia/oppia/issues/28444",
+    "status": "running",
+    "details": {
+      "run_id": "swe_6634b769"
+    }
+  },
+  {
+    "id": "act_d0831e1770",
+    "timestamp": "2026-12-06T16:37:03.445021+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/bowtie-json-schema/bowtie/issues/1928",
+    "status": "running",
+    "details": {
+      "run_id": "swe_e2ee510e"
+    }
+  },
+  {
+    "id": "act_2256321e6d",
+    "timestamp": "2026-12-06T16:41:22.100586+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/bowtie-json-schema/bowtie/issues/1928",
+    "status": "running",
+    "details": {
+      "run_id": "swe_779dc5e6"
+    }
+  },
+  {
+    "id": "act_9df51a49ee",
+    "timestamp": "2026-12-06T16:42:38.757289+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/bowtie-json-schema/bowtie/issues/1928",
+    "status": "running",
+    "details": {
+      "run_id": "swe_84ee0bc9"
+    }
+  },
+  {
+    "id": "act_b57c25c252",
+    "timestamp": "2026-12-06T16:43:06.805714+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/bowtie-json-schema/bowtie/issues/1928",
+    "status": "running",
+    "details": {
+      "run_id": "swe_9696187f"
+    }
+  },
+  {
+    "id": "act_a131c89768",
+    "timestamp": "2026-12-06T16:45:08.162482+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_183fb454"
+    }
+  },
+  {
+    "id": "act_e9063db7c1",
+    "timestamp": "2026-12-06T16:45:13.638881+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_183fb454"
+    }
   }
 ]
