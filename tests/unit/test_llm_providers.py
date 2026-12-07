@@ -139,3 +139,30 @@ class TestPluggableLLMProviders:
 
         trailing_comma = '{"target_file": "app.py", "edits": [{"file": "app.py", "search": "a", "replace": "b",},],}'
         assert LLMClient.extract_json(trailing_comma)["target_file"] == "app.py"
+
+    def test_github_models_provider_routes_openai_compatible_with_pat(self, tmp_path, monkeypatch):
+        from src.llm import providers as prov_mod
+
+        monkeypatch.setattr(prov_mod, "_RUNTIME_KEYS", {})
+        store = LLMSettingsStore(store_path=tmp_path / "llm.json")
+        store.update({
+            "active_provider": "github_models",
+            "github_models_model": "openai/gpt-4o",
+            "github_models_api_key": "ghp_test_token_value",
+        })
+        assert store.get().to_public_dict()["has_github_models_key"] is True
+        raw_saved = (tmp_path / "llm.json").read_text(encoding="utf-8")
+        assert "ghp_test_token_value" not in raw_saved
+
+        gw = ModelGateway(role="coder", settings_store=store)
+        mock_resp = Mock()
+        mock_resp.raise_for_status = Mock()
+        mock_resp.json.return_value = {"choices": [{"message": {"content": "GitHub Models ok"}}]}
+        with patch("requests.post", return_value=mock_resp) as mock_post:
+            res = gw.generate(role="coder", system="sys", user="fix issue")
+
+        assert res.text == "GitHub Models ok"
+        assert res.raw["backend"] == "github_models"
+        assert mock_post.call_args.args[0] == "https://models.github.ai/inference/chat/completions"
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer ghp_test_token_value"
+        assert mock_post.call_args.kwargs["json"]["model"] == "openai/gpt-4o"

@@ -3,11 +3,12 @@ import { CheckCircle2, Cpu, RefreshCw, Save, Wifi, WifiOff } from 'lucide-react'
 import api from '../lib/api'
 
 const PROVIDERS = [
-  { id: 'auto', label: 'Auto (Sovereign Priority Chain)', hint: 'Tries Ollama -> vLLM -> OpenAI-Compatible -> Anthropic fallback' },
+  { id: 'auto', label: 'Auto (Sovereign Priority Chain)', hint: 'Tries Ollama -> vLLM -> OpenAI-Compatible -> GitHub Models/Anthropic fallback' },
   { id: 'hermes', label: 'Hermes 3 (Local Ollama or Hosted Endpoint)', hint: 'Routes directly to Hermes 3 via Ollama or HERMES_BASE_URL' },
   { id: 'ollama', label: 'Ollama (Local Open-Weight Models)', hint: 'Uses local Ollama /v1/chat/completions' },
   { id: 'vllm', label: 'vLLM (High-Throughput Local Server)', hint: 'Uses local vLLM /v1/chat/completions' },
   { id: 'openai_compatible', label: 'OpenAI-Compatible Endpoint', hint: 'Any OpenAI-compatible API endpoint + bearer key' },
+  { id: 'github_models', label: 'GitHub Models (Free via GitHub PAT)', hint: 'Uses models.github.ai (e.g. openai/gpt-4o, openai/gpt-4o-mini) with GitHub token' },
   { id: 'anthropic', label: 'Anthropic Claude', hint: 'Uses Anthropic Messages API via ANTHROPIC_API_KEY' },
 ]
 
@@ -21,10 +22,13 @@ export default function SettingsPage() {
     hermes_model: 'hermes3:8b',
     openai_base_url: 'https://api.openai.com/v1',
     openai_model: 'gpt-4o-mini',
+    github_models_base_url: 'https://models.github.ai/inference',
+    github_models_model: 'openai/gpt-4o-mini',
     anthropic_model: 'claude-sonnet-4-6',
     allow_cloud_fallback: false,
     temperature: 0.2,
     openai_api_key: '',
+    github_models_api_key: '',
     hermes_api_key: '',
     anthropic_api_key: '',
     rag_embedding_provider: 'auto',
@@ -77,6 +81,8 @@ export default function SettingsPage() {
           hermes_model: cfg.hermes_model || 'hermes3:8b',
           openai_base_url: cfg.openai_base_url || prev.openai_base_url,
           openai_model: cfg.openai_model || 'gpt-4o-mini',
+          github_models_base_url: cfg.github_models_base_url || prev.github_models_base_url,
+          github_models_model: cfg.github_models_model || 'openai/gpt-4o-mini',
           anthropic_model: cfg.anthropic_model || 'claude-sonnet-4-6',
           allow_cloud_fallback: Boolean(cfg.allow_cloud_fallback),
           temperature: cfg.temperature ?? 0.2,
@@ -89,6 +95,7 @@ export default function SettingsPage() {
         }))
         setKeyFlags({
           openai: cfg.has_openai_key,
+          github_models: cfg.has_github_models_key,
           hermes: cfg.has_hermes_key,
           anthropic: cfg.has_anthropic_key,
         })
@@ -107,15 +114,23 @@ export default function SettingsPage() {
     try {
       const payload = { ...form }
       if (!payload.openai_api_key) delete payload.openai_api_key
+      if (!payload.github_models_api_key) delete payload.github_models_api_key
       if (!payload.hermes_api_key) delete payload.hermes_api_key
       if (!payload.anthropic_api_key) delete payload.anthropic_api_key
       const updated = await api.updateLlmSettings(payload)
       setKeyFlags({
         openai: updated.has_openai_key,
+        github_models: updated.has_github_models_key,
         hermes: updated.has_hermes_key,
         anthropic: updated.has_anthropic_key,
       })
-      setForm((prev) => ({ ...prev, openai_api_key: '', hermes_api_key: '', anthropic_api_key: '' }))
+      setForm((prev) => ({
+        ...prev,
+        openai_api_key: '',
+        github_models_api_key: '',
+        hermes_api_key: '',
+        anthropic_api_key: '',
+      }))
       setStatusMsg('LLM provider settings saved.')
     } catch (err) {
       setStatusMsg(err?.message || 'Failed to save settings.')
@@ -271,9 +286,7 @@ export default function SettingsPage() {
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-xs text-[#b6b7af]">
-              OpenAI-Compatible API Key {keyFlags.openai && <span className="text-lime">(configured)</span>}
-            </span>
+            <span className="mb-1 block text-xs text-[#b6b7af]">OpenAI-Compatible API Key {keyFlags.openai && <span className="text-lime">(configured)</span>}</span>
             <input
               type="password"
               value={form.openai_api_key}
@@ -283,8 +296,37 @@ export default function SettingsPage() {
             />
           </label>
           <label className="block">
+            <span className="mb-1 block text-xs text-[#b6b7af]">GitHub Models Base URL</span>
+            <input
+              value={form.github_models_base_url}
+              onChange={(e) => setForm({ ...form, github_models_base_url: e.target.value })}
+              className="w-full rounded-xl border border-line bg-[#1b1c19] px-3 py-2 text-xs text-white outline-none focus:border-lime"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs text-[#b6b7af]">GitHub Models Model</span>
+            <input
+              value={form.github_models_model}
+              onChange={(e) => setForm({ ...form, github_models_model: e.target.value })}
+              placeholder="e.g. openai/gpt-4o, openai/gpt-4o-mini, deepseek/DeepSeek-R1"
+              className="w-full rounded-xl border border-line bg-[#1b1c19] px-3 py-2 text-xs text-white outline-none focus:border-lime"
+            />
+          </label>
+          <label className="block">
             <span className="mb-1 block text-xs text-[#b6b7af]">
-              Anthropic API Key {keyFlags.anthropic && <span className="text-lime">(configured)</span>}
+              GitHub Models PAT {keyFlags.github_models && <span className="text-lime">(configured)</span>}
+            </span>
+            <input
+              type="password"
+              value={form.github_models_api_key}
+              onChange={(e) => setForm({ ...form, github_models_api_key: e.target.value })}
+              placeholder="GitHub PAT or uses GITHUB_TOKEN / SWE PAT"
+              className="w-full rounded-xl border border-line bg-[#1b1c19] px-3 py-2 text-xs text-white outline-none focus:border-lime"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs text-[#b6b7af]">
+              Anthropic API Key (optional) {keyFlags.anthropic && <span className="text-lime">(configured)</span>}
             </span>
             <input
               type="password"
@@ -303,7 +345,7 @@ export default function SettingsPage() {
             onChange={(e) => setForm({ ...form, allow_cloud_fallback: e.target.checked })}
             className="h-4 w-4 rounded border-line bg-[#1b1c19]"
           />
-          <span>Allow Anthropic cloud fallback when local Ollama/vLLM is unreachable</span>
+          <span>Allow cloud fallback (GitHub Models / Anthropic) when local Ollama/vLLM is unreachable</span>
         </label>
 
         {/* Multi-Model & Multimodal RAG Settings */}

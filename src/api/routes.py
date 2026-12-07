@@ -475,11 +475,14 @@ class LLMSettingsUpdateRequest(BaseModel):
     hermes_model: Optional[str] = None
     openai_base_url: Optional[str] = None
     openai_model: Optional[str] = None
+    github_models_base_url: Optional[str] = None
+    github_models_model: Optional[str] = None
     anthropic_model: Optional[str] = None
     allow_cloud_fallback: Optional[bool] = None
     temperature: Optional[float] = None
     max_tokens: Optional[int] = None
     openai_api_key: Optional[str] = None
+    github_models_api_key: Optional[str] = None
     hermes_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
     rag_embedding_provider: Optional[str] = None

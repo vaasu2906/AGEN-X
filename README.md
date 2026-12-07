@@ -15,8 +15,8 @@
    - Parses GitHub issue URLs (`https://github.com/owner/repo/issues/<n>`), persists the user's sealed GitHub PAT in the backend user vault across page refreshes, and checks live local Ollama status directly in the header.
    - Fetches repository metadata, issue details, assignees, and contribution rules (`CONTRIBUTING.md`, CLA detection) via the GitHub REST API (`src/agents/specialized/swe_agent.py`).
    - Respects repository rules (skips closed/assigned issues, never pushes directly to protected upstream branches).
-   - Forks the target repo to the contributor's account, performs a shallow clone (`--depth 1 --single-branch`) into an isolated workspace (`data/workspaces/`), creates a feature branch (`fix/issue-<n>-...`), ranks multi-language source files (`.py`, `.go`, `.ts`, `.tsx`, `.js`, `.rs`, `.java`, `.cpp`, etc.) using both path and content matching, skips full-repo test hangs on large repositories while targeting issue-matched tests, validates Python syntax / brace balance & blocks hardcoded placeholder domains, populates repository `.github/PULL_REQUEST_TEMPLATE.md` sections (`Overview`, `Essential Checklist`, `Proof that changes are correct`), pushes to the fork, and opens a linked PR with optional Human-in-the-Loop review and fork merge.
-   - Excludes Hermes in the SWE coder pipeline (`role="coder"`), routing to Ollama code models (e.g. `qwen2.5-coder:3b`), vLLM, OpenAI-compatible, or Anthropic providers.
+   - Forks the target repo to the contributor's account, performs a shallow clone (`--depth 1 --single-branch`) into an isolated workspace (`data/workspaces/`), creates a feature branch (`fix/issue-<n>-...`), indexes monorepos via `git ls-files`, ranks multi-language source files (`.py`, `.go`, `.ts`, `.tsx`, `.js`, `.rs`, `.java`, `.cpp`, etc.) using explicit path refs, code symbols, and content matching, runs an interactive multi-turn agentic loop (`find_files`, `search_code`, `read_file`, atomic multi-file `patch` with per-batch rollback) to fix implementation + tests across files, skips full-repo test hangs on large repositories while targeting issue-matched tests, validates Python/JSON syntax & brace balance across all changed files, populates repository `.github/PULL_REQUEST_TEMPLATE.md` sections (`Overview`, `Essential Checklist`, `Proof that changes are correct`), pushes to the fork, and opens a linked PR with optional Human-in-the-Loop review and fork merge.
+   - Excludes Hermes in the SWE coder pipeline (`role="coder"`), routing to Ollama code models (e.g. `qwen2.5-coder:3b`), **GitHub Models** (free frontier models via GitHub PAT), vLLM, OpenAI-compatible, or Anthropic providers.
 
 3. **Per-User Email Automation (`/`, `/api/email/send`)**
    - Supports any user-provided recipient email (from prompt prose, dedicated recipient input, or authenticated user session) with zero hardcoded owner addresses.
@@ -28,7 +28,8 @@
      - **Hermes 3** (`hermes` — local via Ollama or hosted `HERMES_BASE_URL`, excluding SWE `coder` role)
      - **vLLM** (`vllm`)
      - **OpenAI-Compatible Endpoints** (`openai_compatible`)
-     - **Anthropic** (`anthropic`)
+     - **GitHub Models** (`github_models` — free-tier frontier coding models via `https://models.github.ai/inference` using `GITHUB_MODELS_TOKEN`, `GITHUB_TOKEN`, or session GitHub PAT)
+     - **Anthropic** (`anthropic`, optional)
    - Live Ollama status check (`GET /api/settings/ollama/status`), one-click detached local startup (`POST /api/settings/ollama/start`), `127.0.0.1:11434` IPv4 normalization on Windows, and automatic fallback to installed lighter Ollama models outside tests.
    - Runtime provider & model switching persisted in `data/llm_settings.json` (runtime API keys stay in env vars or process memory only).
 
@@ -92,10 +93,11 @@ cp .env.example .env
 
 | Category | Variable(s) | Description |
 |---|---|---|
-| **LLM Provider** | `LLM_PROVIDER`, `LLM_MODEL` | Active provider (`auto`, `hermes`, `ollama`, `vllm`, `openai_compatible`, `anthropic`) |
+| **LLM Provider** | `LLM_PROVIDER`, `LLM_MODEL` | Active provider (`auto`, `hermes`, `ollama`, `vllm`, `openai_compatible`, `github_models`, `anthropic`) |
 | **Local Models** | `OLLAMA_BASE_URL`, `VLLM_BASE_URL` | Local OpenAI-compatible inference servers |
 | **Hermes** | `HERMES_BASE_URL`, `HERMES_API_KEY`, `HERMES_MODEL` | Hosted Hermes endpoint (blank `HERMES_BASE_URL` uses Ollama) |
 | **OpenAI-Compat** | `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | Any OpenAI-compatible API endpoint |
+| **GitHub Models** | `GITHUB_MODELS_BASE_URL`, `GITHUB_MODELS_TOKEN`, `GITHUB_MODELS_MODEL` | GitHub Models inference endpoint (`https://models.github.ai/inference`, fallback to `GITHUB_TOKEN`) |
 | **Anthropic** | `ANTHROPIC_API_KEY`, `AGENTIC_ALLOW_CLOUD_FALLBACK` | Anthropic API key (`AGENTIC_ALLOW_CLOUD_FALLBACK=1` enables fallback) |
 | **Email** | `EMAIL_PROVIDER`, `EMAIL_FROM` | `auto`, `smtp`, `sendgrid`, `resend`, or `local` |
 | **SMTP** | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`, `SMTP_USE_TLS`, `SMTP_USE_SSL` | SMTP server credentials |
@@ -125,7 +127,7 @@ Open **[http://127.0.0.1:8000/](http://127.0.0.1:8000/)** (or **`http://localhos
 2. **Agent Chat (`/agent`)**: Enter a high-level goal like `"build a todo app with auth and tests"` or ask coding questions, watch the rotating generating indicator, and inspect the task checklist, tool calls, generated source files, and test output.
 3. **Workflows (`/`)**: Run single-goal DAG workflows and send emails to any recipient email entered in the prompt or recipient field.
 4. **SWE Agent (`/swe`)**: Paste any open GitHub issue URL (e.g. `https://github.com/<owner>/<repo>/issues/<number>`) with `GITHUB_TOKEN` or a UI PAT connected to clone, fix, validate, push to a fork, and open a PR.
-5. **LLM Settings (`/settings`)**: Check/start local Ollama, switch providers/models (`ollama`, `hermes`, `vllm`, `openai_compatible`, `anthropic`) plus Multimodal RAG embedding, vision, and reranking models, and probe connectivity.
+5. **LLM Settings (`/settings`)**: Check/start local Ollama, switch providers/models (`ollama`, `hermes`, `vllm`, `openai_compatible`, `github_models`, `anthropic`) plus Multimodal RAG embedding, vision, and reranking models, and probe connectivity.
 6. **RAG Studio (`/rag`)**: Upload documents, spreadsheets, code, and images to query grounded multimodal answers with inline citations.
 7. **MCP Hub (`/mcp`)**: Register/discover external `stdio` or `http` MCP servers, run discovered tools, or copy the AGEN-X MCP Server config (`python -m src.mcp.server` or `POST /mcp`).
 8. **Tools & Audit (`/tools`)**: Inspect registered connectors and verify the SHA-256 hash-chained audit log.

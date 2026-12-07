@@ -42,11 +42,16 @@ export default function SweAgentPage() {
   const [isCheckingUser, setIsCheckingUser] = useState(false)
   const [ollamaStatus, setOllamaStatus] = useState(null)
   const [startingOllama, setStartingOllama] = useState(false)
+  const [llmConfig, setLlmConfig] = useState(null)
 
   async function refreshOllamaStatus() {
     try {
-      const st = await api.getOllamaStatus()
+      const [st, cfg] = await Promise.all([
+        api.getOllamaStatus(),
+        api.getLlmSettings().catch(() => null),
+      ])
       setOllamaStatus(st)
+      if (cfg) setLlmConfig(cfg)
     } catch {
       /* offline */
     }
@@ -378,8 +383,21 @@ export default function SweAgentPage() {
           </p>
         </div>
 
-        {/* Ollama & GitHub Badges */}
+        {/* Active LLM, Ollama & GitHub Badges */}
         <div className="flex flex-wrap items-center gap-3">
+          {llmConfig && llmConfig.active_provider && llmConfig.active_provider !== 'auto' && llmConfig.active_provider !== 'ollama' && (
+            <div
+              className="flex items-center gap-2 rounded-full border border-lime/30 bg-[#162215] px-3.5 py-1.5 text-xs text-[#d1d1ca]"
+              title="Configured active provider in LLM Settings"
+            >
+              <span className="h-2 w-2 rounded-full bg-lime" />
+              <span>
+                {llmConfig.active_provider === 'github_models'
+                  ? `GitHub Models (${llmConfig.model || llmConfig.github_models_model || 'openai/gpt-4o-mini'})`
+                  : `${llmConfig.active_provider} (${llmConfig.model || llmConfig.openai_model || llmConfig.anthropic_model || 'active'})`}
+              </span>
+            </div>
+          )}
           {ollamaStatus && (
             <div
               className={`flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs ${

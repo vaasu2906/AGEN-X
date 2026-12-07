@@ -249,7 +249,7 @@ class ModelGateway:
 
         for backend, model, _ in candidates:
             try:
-                if backend in ("ollama", "vllm", "openai_compatible", "hermes"):
+                if backend in ("ollama", "vllm", "openai_compatible", "github_models", "hermes"):
                     base_url, resolved_model, api_key = self._resolve_openai_target(backend, model)
                     yield from openai_compatible_stream(
                         base_url=base_url,
@@ -327,6 +327,14 @@ class ModelGateway:
         if active == "openai_compatible":
             m = custom_model or os.environ.get("OPENAI_MODEL") or cfg.openai_model or "gpt-4o-mini"
             return [("openai_compatible", m, False)]
+        if active == "github_models":
+            m = (
+                custom_model
+                or os.environ.get("GITHUB_MODELS_MODEL")
+                or cfg.github_models_model
+                or "openai/gpt-4o-mini"
+            )
+            return [("github_models", m, False)]
         if active == "anthropic":
             m = custom_model or os.environ.get("AGENTIC_DEFAULT_MODEL") or cfg.anthropic_model or "claude-sonnet-4-6"
             return [("anthropic", m, False)]
@@ -356,6 +364,17 @@ class ModelGateway:
             self._append_installed_ollama_fallbacks(calls, exclude_hermes=(role == "coder"))
         if "openai_compatible" in self.backend_priority and get_provider_api_key("openai_compatible"):
             calls.append(("openai_compatible", os.environ.get("OPENAI_MODEL", cfg.openai_model), True))
+        if (
+            self.allow_cloud_fallback
+            and (get_provider_api_key("github_models") or getattr(self, "_runtime_github_token", None))
+        ):
+            calls.append(
+                (
+                    "github_models",
+                    os.environ.get("GITHUB_MODELS_MODEL", cfg.github_models_model),
+                    True,
+                )
+            )
         if "anthropic" in self.backend_priority and self.allow_cloud_fallback:
             calls.append(("anthropic", os.environ.get("AGENTIC_DEFAULT_MODEL", cfg.anthropic_model), True))
 
@@ -380,6 +399,18 @@ class ModelGateway:
             api_key = get_provider_api_key("openai_compatible")
             if not api_key and "localhost" not in base and "127.0.0.1" not in base:
                 raise LLMUnavailableError("OPENAI_API_KEY not configured for remote OpenAI-compatible provider.")
+            return base, model, api_key
+        if backend == "github_models":
+            base = (
+                os.environ.get("GITHUB_MODELS_BASE_URL")
+                or cfg.github_models_base_url
+                or "https://models.github.ai/inference"
+            )
+            api_key = get_provider_api_key("github_models") or getattr(self, "_runtime_github_token", None)
+            if not api_key:
+                raise LLMUnavailableError(
+                    "GitHub token not configured for GitHub Models (set GITHUB_MODELS_TOKEN/GITHUB_TOKEN or paste PAT in Settings)."
+                )
             return base, model, api_key
         raise LLMUnavailableError(f"Unknown OpenAI-compatible backend '{backend}'.")
 
@@ -408,7 +439,7 @@ class ModelGateway:
         temperature: float,
         schema: Optional[Dict[str, Any]],
     ) -> str:
-        if backend in ("ollama", "vllm", "hermes", "openai_compatible"):
+        if backend in ("ollama", "vllm", "hermes", "openai_compatible", "github_models"):
             base_url, resolved_model, api_key = self._resolve_openai_target(backend, model)
             return openai_compatible_chat(
                 base_url=base_url,

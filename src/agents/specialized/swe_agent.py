@@ -15,6 +15,7 @@ Executes a genuine end-to-end contribution workflow:
 from __future__ import annotations
 
 import datetime
+import fnmatch
 import json
 import logging
 import os
@@ -603,12 +604,24 @@ class SweAgentManager:
                 t_code, t_out, t_err = self._run_cmd(test_cmd, cwd=ws_path, timeout=90, secrets=secrets)
                 baseline_output = f"{t_out}\n{t_err}".strip()
                 baseline_test_ok = t_code == 0
-                missing_mod_match = re.search(r"No module named ['\"]([A-Za-z0-9_.-]+)['\"]", baseline_output)
+                missing_mod_match = re.search(
+                    r"(?:ModuleNotFoundError|ImportError):\s*No module named ['\"]([A-Za-z0-9_.-]+)['\"]",
+                    baseline_output,
+                )
+                is_collection_or_import_error = (
+                    "collected 0 items" in baseline_output
+                    or "ImportError while importing test module" in baseline_output
+                    or "Interrupted:" in baseline_output
+                    or "ERROR collecting" in baseline_output
+                    or " during collection " in baseline_output
+                )
+                top_mod = missing_mod_match.group(1).split(".")[0] if missing_mod_match else ""
                 is_missing_external_dep = (
                     not baseline_test_ok
                     and missing_mod_match is not None
-                    and ("collected 0 items" in baseline_output or "ImportError while importing test module" in baseline_output)
-                    and not (ws_path / missing_mod_match.group(1).split(".")[0]).exists()
+                    and is_collection_or_import_error
+                    and not (ws_path / top_mod).exists()
+                    and not (ws_path / "src" / top_mod).exists()
                 )
                 if is_missing_external_dep:
                     dep_name = missing_mod_match.group(1)
@@ -669,6 +682,7 @@ class SweAgentManager:
                         contributing_text=contributing_text,
                         failure_output=last_failure_feedback,
                         gateway=gateway,
+                        github_token=token,
                     )
                     run.target_file = fix_meta.get("target_file", run.target_file)
                     run.reasoning = fix_meta.get("reasoning", run.reasoning)
@@ -710,9 +724,12 @@ class SweAgentManager:
             else:
                 verified_tests = True
 
-            # Run Linters (targeted to changed .py files or small repos)
+            # Run Linters (targeted to all changed .py files or small repos)
+            changed_paths = [cf["path"] for cf in changed_files if cf.get("path")] or (
+                [run.target_file] if run.target_file else []
+            )
             verify_lint_cmd = self._detect_lint_command(
-                ws_path, target_files=[run.target_file] if run.target_file else None
+                ws_path, target_files=changed_paths or None
             ) or lint_cmd
             if verify_lint_cmd:
                 l_code, l_out, l_err = self._run_cmd(verify_lint_cmd, cwd=ws_path, timeout=90, secrets=secrets)
@@ -795,6 +812,40 @@ class SweAgentManager:
         return collected
 
     @classmethod
+    def _list_repo_files(
+        cls,
+        ws_path: Path,
+        max_files: int = 25000,
+    ) -> List[Path]:
+        """Lists non-ignored repository files via `git ls-files` fast path, falling back to pruned walk."""
+        if (ws_path / ".git").exists():
+            try:
+                proc = subprocess.run(
+                    ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                    cwd=str(ws_path),
+                    capture_output=True,
+                    timeout=8,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    collected: List[Path] = []
+                    for raw in proc.stdout.split(b"\x00"):
+                        if not raw:
+                            continue
+                        rel = raw.decode("utf-8", errors="ignore")
+                        if any(part in cls._SKIP_SCAN_DIRS for part in Path(rel).parts):
+                            continue
+                        cand = ws_path / rel
+                        if cand.is_file():
+                            collected.append(cand)
+                            if len(collected) >= max_files:
+                                break
+                    if collected:
+                        return collected
+            except Exception:
+                pass
+        return cls._iter_workspace_files(ws_path, max_files=max_files)
+
+    @classmethod
     def _detect_test_command(
         cls,
         ws_path: Path,
@@ -804,7 +855,7 @@ class SweAgentManager:
     ) -> Tuple[Optional[List[str]], str]:
         import sys
 
-        all_files = cls._iter_workspace_files(ws_path, max_files=6000)
+        all_files = cls._list_repo_files(ws_path, max_files=25000)
         py_test_files: List[Path] = []
         code_count = 0
         for p in all_files:
@@ -945,6 +996,156 @@ class SweAgentManager:
         return None
 
     @staticmethod
+    def _strip_line_number_prefixes(block: str) -> str:
+        """Removes accidental leading `123: ` prefixes if a model copies line numbers into replace text."""
+        lines = block.splitlines()
+        if lines and all(re.match(r"^\s*\d{1,5}:\s?", ln) or not ln.strip() for ln in lines):
+            return "\n".join(re.sub(r"^\s*\d{1,5}:\s?", "", ln, count=1) for ln in lines)
+        return block
+
+    @staticmethod
+    def _apply_line_range_replace(
+        original: str, start_line: int, end_line: int, replace: str
+    ) -> Optional[str]:
+        """Replaces 1-indexed inclusive lines `start_line..end_line` cleanly, preserving line endings."""
+        orig_lines = original.splitlines(keepends=True)
+        total = len(orig_lines)
+        if total == 0 or start_line < 1 or end_line < start_line or start_line > total:
+            return None
+        end_line = min(end_line, total)
+        line_ending = "\r\n" if "\r\n" in original else "\n"
+        clean_replace = replace.replace("\r\n", "\n").rstrip("\n")
+        replacement_block = (clean_replace + line_ending) if clean_replace else ""
+        if line_ending != "\n":
+            replacement_block = replacement_block.replace("\n", line_ending)
+        return "".join(orig_lines[: start_line - 1]) + replacement_block + "".join(orig_lines[end_line:])
+
+    @staticmethod
+    def _extract_code_outline(content: str, max_symbols: int = 35) -> str:
+        """Builds a compact symbol index (L<num>: <signature>) for navigating large source files."""
+        sig_re = re.compile(
+            r"^\s*(?:export\s+)?(?:async\s+)?(?:class|def|func|interface|type)\s+[A-Za-z0-9_]+"
+            r"|^\s*(?:public|private|protected)?\s*(?:async\s+)?[A-Za-z0-9_]+\([^)]*\)\s*(?::\s*[\w<>[\]| ,]+)?\s*\{"
+            r"|^@[a-z_]+(?:sub)?command"
+        )
+        out: List[str] = []
+        lines = content.splitlines()
+        for idx, line in enumerate(lines, start=1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("//", "#", "*")):
+                continue
+            if sig_re.match(line):
+                # Include next line if decorator (e.g. @subcommand) precedes def
+                label = stripped[:100]
+                if label.startswith("@") and idx < len(lines):
+                    nxt = lines[idx].strip()
+                    if nxt:
+                        label = f"{label} -> {nxt[:70]}"
+                out.append(f"L{idx:04d}: {label}")
+                if len(out) >= max_symbols:
+                    break
+        return "\n".join(out)
+
+    @classmethod
+    def _format_numbered_code_context(
+        cls,
+        content: str,
+        issue_tokens: List[str],
+        max_chars: int = 3600,
+        explicit_ranges: Optional[List[Tuple[int, int]]] = None,
+    ) -> str:
+        """Formats source file excerpts with 1-indexed line numbers and outline for large files."""
+        lines = content.splitlines()
+        total = len(lines)
+        if len(content) <= max_chars:
+            return "\n".join(f"{i:04d}: {ln}" for i, ln in enumerate(lines, start=1))
+
+        outline = cls._extract_code_outline(content, max_symbols=28)
+        windows: List[Tuple[int, int]] = []
+        if explicit_ranges:
+            for s, e in explicit_ranges[:2]:
+                s_clamped = max(1, min(total, int(s)))
+                e_clamped = max(s_clamped, min(total, int(e)))
+                windows.append((s_clamped, min(e_clamped, s_clamped + 85)))
+        if not windows:
+            # Find up to 2 best matching line hits by scoring token matches per line
+            hits: List[Tuple[int, int]] = []
+            for idx, ln in enumerate(lines, start=1):
+                low = ln.lower()
+                sc = sum(1 for tok in issue_tokens[:10] if tok in low or tok.replace("-", "_") in low)
+                if sc > 0:
+                    hits.append((sc, idx))
+            hits.sort(reverse=True)
+            chosen_centers: List[int] = []
+            for _, ln_num in hits:
+                if all(abs(ln_num - c) > 45 for c in chosen_centers):
+                    chosen_centers.append(ln_num)
+                if len(chosen_centers) >= 2:
+                    break
+            if not chosen_centers:
+                chosen_centers = [1]
+            for c in sorted(chosen_centers):
+                windows.append((max(1, c - 20), min(total, c + 35)))
+
+        parts: List[str] = []
+        if outline:
+            parts.append(f"[Outline ({total} total lines)]\n{outline}")
+        budget = max_chars - len("\n".join(parts)) - 120
+        per_win = max(600, budget // max(1, len(windows)))
+        for s_line, e_line in windows:
+            chunk_lines = []
+            used = 0
+            for ln_no in range(s_line, e_line + 1):
+                formatted = f"{ln_no:04d}: {lines[ln_no - 1]}"
+                if used + len(formatted) + 1 > per_win:
+                    break
+                chunk_lines.append(formatted)
+                used += len(formatted) + 1
+            if chunk_lines:
+                parts.append(f"[Lines {s_line}-{s_line + len(chunk_lines) - 1}]\n" + "\n".join(chunk_lines))
+        return "\n\n".join(parts)
+
+    def _scout_target_ranges(
+        self,
+        coder_gw: ModelGateway,
+        issue_title: str,
+        issue_excerpt: str,
+        rel_paths: List[str],
+        outlines_by_file: Dict[str, str],
+    ) -> Dict[str, List[Tuple[int, int]]]:
+        """Phase-1 scout asks the model which line ranges in large files to inspect before editing."""
+        if not outlines_by_file:
+            return {}
+        outline_text = "\n\n".join(
+            f"### {rel}\n{out}" for rel, out in list(outlines_by_file.items())[:2]
+        )
+        scout_sys = (
+            "You are locating where to inspect in a repository to solve an issue.\n"
+            "Output ONLY JSON: {\"reads\": [{\"file\": \"<path>\", \"start_line\": <int>, \"end_line\": <int>}]}\n"
+            "Pick 1 or 2 line windows (<= 70 lines each) based on the Issue and Symbol Outlines."
+        )
+        scout_user = (
+            f"Issue: {issue_title}\n{issue_excerpt[:500]}\n\n"
+            f"Candidate Files:\n" + "\n".join(rel_paths[:6]) + "\n\n"
+            f"Outlines:\n{outline_text[:2400]}"
+        )
+        try:
+            resp = coder_gw.generate(role="coder", system=scout_sys, user=scout_user, max_tokens=180)
+            parsed = LLMClient.extract_json(resp.text)
+            ranges: Dict[str, List[Tuple[int, int]]] = {}
+            for item in (parsed.get("reads") or [])[:3]:
+                if not isinstance(item, dict):
+                    continue
+                rf = str(item.get("file") or "").lstrip("./\\")
+                s = int(item.get("start_line") or 1)
+                e = int(item.get("end_line") or (s + 60))
+                if rf and s > 0:
+                    ranges.setdefault(rf, []).append((s, max(s + 10, min(e, s + 80))))
+            return ranges
+        except Exception:
+            return {}
+
+    @staticmethod
     def _extract_relevant_snippet(
         content: str,
         issue_tokens: List[str],
@@ -983,93 +1184,117 @@ class SweAgentManager:
         suffix = "\n... [truncated]" if end < len(content) else ""
         return prefix + content[start:end] + suffix
 
-    def _llm_synthesize_fix(
-        self,
+    _SOURCE_EXTS: Set[str] = {
+        ".py", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs",
+        ".rb", ".php", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte", ".sh", ".sql",
+    }
+    _CONFIG_EXTS: Set[str] = {".html", ".css", ".scss", ".json", ".md", ".yaml", ".yml", ".toml"}
+    _NOISE_FILE_MARKERS: Tuple[str, ...] = (
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "cargo.lock",
+        "changelog", "gh-banner", "license",
+    )
+
+    @classmethod
+    def _rank_issue_files(
+        cls,
         ws_path: Path,
+        all_files: List[Path],
         issue_title: str,
         issue_body: str,
-        contributing_text: str,
         failure_output: str,
-        gateway: Optional[ModelGateway] = None,
-    ) -> Dict[str, Any]:
-        """Collects relevant workspace files and asks the configured coder LLM for a JSON patch."""
-        coder_gw = gateway
-        if coder_gw is None:
-            cfg = llm_settings_store.get()
-            if "PYTEST_CURRENT_TEST" not in os.environ and cfg.active_provider in ("hermes", "ollama", "auto"):
-                st = check_ollama_status()
-                if not st.get("running"):
-                    start_local_ollama(wait_seconds=6.0)
-            # SWE Agent never uses Hermes (use Ollama/code model, OpenAI-compatible, or Anthropic)
-            provider_override = "ollama" if cfg.active_provider == "hermes" else None
-            coder_gw = ModelGateway(role="coder", provider=provider_override)
-
-        # Fast pruned file discovery across Python, JS/TS, Go, Rust, Java, C/C++, Ruby, PHP, etc.
-        source_exts = {
-            ".py", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs",
-            ".rb", ".php", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".sh", ".sql",
-        }
-        config_exts = {".html", ".css", ".json", ".md", ".yaml", ".yml", ".toml"}
-        all_files = [
-            p
-            for p in self._iter_workspace_files(ws_path, max_files=6000)
-            if p.suffix in source_exts or p.suffix in config_exts
-        ]
-
-        issue_blob = f"{issue_title}\n{issue_body}\n{failure_output}".lower()
+    ) -> Tuple[List[Tuple[int, Path]], List[str], List[str], Dict[str, int]]:
+        """Ranks repository files by path hints, code symbols, and source-content relevance."""
+        raw_issue = f"{issue_title}\n{issue_body}\n{failure_output}"
+        # Strip GitHub/docs links completely; keep only non-GitHub endpoint paths (e.g. /v1/batch)
+        raw_clean = re.sub(
+            r"https?://(?:[^\s]*github[^\s]*|docs\.[^\s]+|[^\s]*badge[^\s]*)\S*",
+            " ",
+            raw_issue,
+            flags=re.IGNORECASE,
+        )
+        raw_clean = re.sub(r"https?://[^/\s]+", " ", raw_clean, flags=re.IGNORECASE)
+        issue_blob = raw_clean.lower()
         stop_words = {
             "issue", "failure", "acceptance", "test", "tests", "http", "https", "github",
             "true", "false", "send", "step", "observe", "request", "response", "following",
             "attached", "currently", "behavior", "endpoint", "header", "server", "description",
             "reproduce", "steps", "severity", "images", "image", "user-attachments", "assets",
+            "example", "expected", "actual", "version", "using", "should", "would",
         }
         issue_tokens = list(dict.fromkeys(
             tok
             for tok in re.findall(r"[a-z0-9][a-z0-9_-]{3,}", issue_blob)
             if tok not in stop_words
         ))
+        explicit_refs = list(dict.fromkeys(
+            ref.lower().lstrip("./")
+            for ref in re.findall(
+                r"[A-Za-z0-9_./-]+\.(?:py|go|rs|java|kt|ts|tsx|js|jsx|mjs|vue|svelte|html|css|json|ya?ml|toml)\b",
+                raw_clean,
+            )
+            if not ref.lower().startswith("v")
+        ))
+        backtick_terms = list(dict.fromkeys(
+            bt.strip("`").lower()
+            for bt in re.findall(r"`([A-Za-z0-9_./-]{3,48})`", raw_clean)
+            if bt.strip("`").lower() not in stop_words and "://" not in bt
+        ))
+        camel_terms = list(dict.fromkeys(
+            ct.lower()
+            for ct in re.findall(r"\b[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]+)+\b", raw_clean)
+        ))
         path_hints = list(dict.fromkeys(
             p_hint
             for p_hint in re.findall(r"/[a-z0-9][a-z0-9_/-]{3,}", issue_blob)
             if not any(ig in p_hint for ig in ("/issues/", "/pull/", "/assets/", "/user-attachments/"))
         ))
-        # Prioritize distinctive domain identifiers (e.g. 'cors', camel/hyphen headers, function tokens)
+        symbol_terms = list(dict.fromkeys([*backtick_terms, *camel_terms]))[:8]
         content_terms = list(dict.fromkeys(
-            [*path_hints, *[t for t in issue_tokens if t not in {"batch", "config", "configuration", "arbitrary", "arbitrary-origin", "credentials", "enabled"}][:8]]
+            [*path_hints, *symbol_terms, *[t for t in issue_tokens if t not in {"batch", "config", "configuration", "arbitrary", "arbitrary-origin", "credentials", "enabled"}][:8]]
         ))
         title_lower = (issue_title or "").lower()
         wants_test_file = any(k in title_lower for k in ("_test.", ".spec.", "acceptance", "unit test", "ci failure"))
 
-        # Rank files by both path match AND source-content matches
         scored: List[Tuple[int, Path]] = []
         for p in all_files:
             rel = str(p.relative_to(ws_path)).replace("\\", "/").lower()
             is_test = any(k in rel for k in ("_test.", ".test.", ".spec.", "/tests/", "/test/", "integration_test/"))
             score = 0
+            if any(rel == er or rel.endswith("/" + er) or p.name.lower() == Path(er).name for er in explicit_refs):
+                score += 30
             if rel in issue_blob or p.name.lower() in issue_blob:
                 score += 20
             for tok in issue_tokens:
                 if tok in rel or tok.replace("-", "_") in rel:
                     score += 6
+            for sym in symbol_terms:
+                if sym in rel:
+                    score += 8
             if p.stem.lower() in issue_blob and len(p.stem) > 2:
                 score += 5
-            if p.suffix in source_exts:
-                score += 4
+            if p.suffix in cls._SOURCE_EXTS:
+                score += 14
+            elif p.suffix in cls._CONFIG_EXTS and rel not in explicit_refs and p.name.lower() not in explicit_refs:
+                score -= 16
             if not is_test and not wants_test_file:
                 score += 8
             elif is_test and wants_test_file:
                 score += 6
-            if p.name in {"__init__.py", "__main__.py"} and p.name not in issue_blob:
-                score -= 10
+            if p.name in {"__init__.py", "__main__.py"} and rel not in explicit_refs and p.name not in issue_blob:
+                score -= 25
+            if any(noise in rel for noise in cls._NOISE_FILE_MARKERS) and not any(n in issue_blob for n in cls._NOISE_FILE_MARKERS if n in rel):
+                score -= 25
 
-            # Fast content scan on source files <= 200 KB to catch handlers whose filename differs from topic
-            if p.suffix in source_exts and (not is_test or wants_test_file):
+            if p.suffix in cls._SOURCE_EXTS and (not is_test or wants_test_file):
                 try:
                     if p.stat().st_size <= 200_000:
                         txt_lower = p.read_text(encoding="utf-8", errors="ignore").lower()
                         for ph in path_hints[:4]:
                             if ph in txt_lower:
                                 score += 14
+                        for sym in symbol_terms[:6]:
+                            if sym in txt_lower:
+                                score += 12
                         for term in content_terms[:8]:
                             if term in txt_lower:
                                 score += 7
@@ -1079,75 +1304,132 @@ class SweAgentManager:
         scored.sort(key=lambda x: x[0], reverse=True)
 
         line_hints: Dict[str, int] = {}
-        for ref_path, ref_line in re.findall(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,5}):(\d+)", f"{issue_title}\n{issue_body}\n{failure_output}"):
+        for ref_path, ref_line in re.findall(r"([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,5}):(\d+)", raw_issue):
             try:
                 line_hints[ref_path.lower()] = int(ref_line)
                 line_hints[Path(ref_path).name.lower()] = int(ref_line)
             except ValueError:
                 pass
+        return scored, issue_tokens, content_terms, line_hints
 
-        top_paths = [p for _, p in scored[:8]]
-        rel_paths = [str(p.relative_to(ws_path)).replace("\\", "/") for p in top_paths]
+    @classmethod
+    def _agent_find_files(cls, all_rel_paths: List[str], pattern: str, limit: int = 35) -> str:
+        """Tool handler: locates repository files matching a substring or glob pattern."""
+        pat = (pattern or "").strip().lower()
+        if not pat:
+            return "\n".join(all_rel_paths[:limit]) or "No files found."
+        is_glob = any(ch in pat for ch in "*?[]")
+        matches: List[str] = []
+        for rel in all_rel_paths:
+            rl = rel.lower()
+            if "lock" not in pat and rl.endswith(("-lock.json", ".lock")):
+                continue
+            if (is_glob and fnmatch.fnmatch(rl, pat)) or (not is_glob and pat in rl):
+                matches.append(rel)
+                if len(matches) >= limit:
+                    break
+        return "\n".join(matches) if matches else f"No files matched pattern '{pattern}'."
 
-        context_snippets = []
-        for idx, (_, p) in enumerate(scored[:2]):
+    @classmethod
+    def _agent_search_code(
+        cls, ws_path: Path, code_files: List[Path], query: str, file_glob: str = "", limit: int = 25
+    ) -> str:
+        """Tool handler: searches source/config files for a case-insensitive pattern and returns path:line hits."""
+        q = (query or "").strip()
+        if len(q) < 2:
+            return "Provide a search query of at least 2 characters."
+        q_lower = q.lower()
+        fg = (file_glob or "").strip().lower()
+        hits: List[str] = []
+        for p in code_files:
             rel = str(p.relative_to(ws_path)).replace("\\", "/")
+            rl = rel.lower()
+            if rl.endswith(("-lock.json", ".lock", ".min.js")):
+                continue
+            if fg:
+                if fg.startswith(".") and not rl.endswith(fg):
+                    continue
+                elif any(c in fg for c in "*?") and not fnmatch.fnmatch(rl, fg):
+                    continue
+                elif not fg.startswith(".") and fg not in rl:
+                    continue
             try:
-                content = p.read_text(encoding="utf-8", errors="ignore")
-                focus_line = next(
-                    (ln for hint_k, ln in line_hints.items() if hint_k in rel.lower()),
-                    None,
-                )
-                snippet = self._extract_relevant_snippet(
-                    content,
-                    content_terms or issue_tokens,
-                    max_chars=3600 if idx == 0 else 1200,
-                    focus_line=focus_line,
-                )
-                context_snippets.append(f"### File: {rel}\n```\n{snippet}\n```")
+                if p.stat().st_size > 250_000:
+                    continue
+                lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
             except OSError:
                 continue
+            per_file = 0
+            for idx, line in enumerate(lines, start=1):
+                if q_lower in line.lower():
+                    hits.append(f"{rel}:{idx}: {line.strip()[:160]}")
+                    per_file += 1
+                    if len(hits) >= limit:
+                        return "\n".join(hits)
+                    if per_file >= 4:
+                        break
+        return "\n".join(hits) if hits else f"No code matches found for '{query}'."
 
-        example_path = rel_paths[0] if rel_paths else "target_file"
-        issue_excerpt = self._extract_relevant_snippet(
-            issue_body,
-            ["stacktrace", "error:", "fail ", "at ", *issue_tokens],
-            max_chars=900,
-        )
-        system_prompt = (
-            "You are an autonomous SWE-Agent fixing a GitHub issue in a real git repository.\n"
-            "Inspect the Issue Details & Stacktrace and File Contents carefully.\n"
-            "Output ONLY a single valid JSON object (no markdown prose) containing three keys:\n"
-            '- "target_file": string path chosen from Candidate Files\n'
-            '- "reasoning": concise technical explanation of the real bug and fix\n'
-            '- "edits": non-empty list of edit objects, each having keys "file", "search", and "replace"\n'
-            "CRITICAL RULES:\n"
-            "1. Every `search` string must copy ALL existing lines of the block verbatim from File Contents "
-            "(from the opening line through its closing `}` / `)` — NEVER replace only an opening line).\n"
-            "2. NEVER hardcode fake placeholder domains or credentials (no `trusted-origin.com`, `example.com`, etc.); "
-            "use the repository's existing config/variables or safe secure defaults.\n"
-            "3. Ensure valid, compilable syntax in the target language."
-        )
-        user_prompt = (
-            f"Issue Title: {issue_title}\n"
-            f"Issue Details & Stacktrace:\n{issue_excerpt}\n\n"
-            f"Contributing:\n{contributing_text[:300]}\n\n"
-            f"Latest Error:\n{failure_output[:500]}\n\n"
-            f"Candidate Files (primary = {example_path}):\n" + "\n".join(rel_paths) + "\n\n"
-            f"File Contents:\n" + "\n\n".join(context_snippets)
-        )
-
-        resp = coder_gw.generate(role="coder", system=system_prompt, user=user_prompt, max_tokens=800)
-        parsed = LLMClient.extract_json(resp.text)
-        edits = parsed.get("edits") or []
-        if not edits and (parsed.get("content") or parsed.get("replace") or parsed.get("search")):
-            edits = [parsed]
-        if not edits:
-            raise RuntimeError("Coder LLM returned no edits.")
-
+    @classmethod
+    def _agent_read_file(
+        cls, ws_path: Path, rel_paths: List[str], raw_file: str, start_line: int = 1, end_line: int = 110
+    ) -> str:
+        """Tool handler: reads numbered lines of any repository file safely within ws_path."""
+        req_rel = str(raw_file or "").strip().lstrip("./\\").replace("\\", "/")
+        if not req_rel:
+            return "Specify 'file' to read."
         ws_resolved = ws_path.resolve()
-        for edit in edits:
-            raw_file = str(edit.get("file") or parsed.get("target_file") or "").lstrip("./\\")
+        rel_file = req_rel
+        if not (ws_path / rel_file).is_file():
+            matched = next(
+                (rp for rp in rel_paths if rp == req_rel or rp.endswith("/" + req_rel) or Path(rp).name == Path(req_rel).name),
+                None,
+            )
+            if not matched:
+                return f"File not found: '{req_rel}'. Use 'find_files' to check exact relative paths."
+            rel_file = matched
+        target = (ws_path / rel_file).resolve()
+        if ws_resolved not in target.parents and target != ws_resolved:
+            return f"Unsafe path blocked: {req_rel}"
+        try:
+            lines = target.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError as exc:
+            return f"Unable to read {rel_file}: {exc}"
+        total = len(lines)
+        if total == 0:
+            return f"File: {rel_file} (0 lines — empty file)"
+        try:
+            s_i = max(1, int(start_line))
+        except (TypeError, ValueError):
+            s_i = 1
+        try:
+            e_i = max(s_i, int(end_line))
+        except (TypeError, ValueError):
+            e_i = s_i + 109
+        e_i = min(total, min(e_i, s_i + 119))
+        s_i = min(s_i, total)
+        rendered = "\n".join(f"{ln:04d}: {lines[ln - 1]}" for ln in range(s_i, e_i + 1))
+        if len(rendered) > 5500:
+            rendered = rendered[:5500] + "\n... [truncated]"
+        return f"File: {rel_file} (Lines {s_i}-{e_i} of {total}):\n```\n{rendered}\n```"
+
+    def _apply_patch_edits(
+        self,
+        ws_path: Path,
+        edits: List[Dict[str, Any]],
+        default_target_file: str,
+        rel_paths: List[str],
+        raw_issue_blob: str,
+    ) -> List[str]:
+        """Applies one or more file edits atomically with validation and per-batch rollback on error."""
+        ws_resolved = ws_path.resolve()
+        snapshots: Dict[Path, Optional[str]] = {}
+        prepared: List[Tuple[int, str, Path, Dict[str, Any]]] = []
+
+        for idx, edit in enumerate(edits):
+            if not isinstance(edit, dict):
+                raise RuntimeError("Each item in 'edits' must be a JSON object.")
+            raw_file = str(edit.get("file") or default_target_file or "").lstrip("./\\").replace("\\", "/")
             rel_file = raw_file
             if rel_file and not (ws_path / rel_file).exists():
                 matched_rel = next(
@@ -1163,37 +1445,350 @@ class SweAgentManager:
                 if matched_rel:
                     rel_file = matched_rel
             target = (ws_path / rel_file).resolve()
-            if not str(target).startswith(str(ws_resolved)):
+            if not str(target).startswith(str(ws_resolved)) or target == ws_resolved:
                 raise ValueError(f"Unsafe path traversal in edit: {rel_file}")
-            if isinstance(edit.get("content"), str) and edit["content"].strip():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(edit["content"], encoding="utf-8")
+            prepared.append((idx, rel_file.replace("\\", "/"), target, edit))
+
+        # Apply pure line-range edits on the same file bottom-up so earlier hunks don't shift later line numbers
+        same_file_line_edits: Dict[Path, List[Tuple[int, str, Path, Dict[str, Any]]]] = {}
+        ordered_items: List[Tuple[int, str, Path, Dict[str, Any]]] = []
+        for item in prepared:
+            _, _, target, edit = item
+            search_val = str(edit.get("search") or edit.get("old") or edit.get("original") or "").strip()
+            has_content = isinstance(edit.get("content"), str) and bool(edit["content"].strip())
+            if not search_val and not has_content and edit.get("start_line") is not None:
+                same_file_line_edits.setdefault(target, []).append(item)
+            ordered_items.append(item)
+        if any(len(v) > 1 for v in same_file_line_edits.values()):
+            reordered: List[Tuple[int, str, Path, Dict[str, Any]]] = []
+            emitted_targets: Set[Path] = set()
+            for item in ordered_items:
+                t = item[2]
+                if t in same_file_line_edits and len(same_file_line_edits[t]) > 1:
+                    if t in emitted_targets:
+                        continue
+                    emitted_targets.add(t)
+                    line_group = sorted(
+                        same_file_line_edits[t],
+                        key=lambda x: int(x[3].get("start_line", 0)),
+                        reverse=True,
+                    )
+                    reordered.extend(line_group)
+                else:
+                    reordered.append(item)
+            ordered_items = reordered
+
+        touched_rel: List[str] = []
+        try:
+            for _, rel_file, target, edit in ordered_items:
+                if target not in snapshots:
+                    snapshots[target] = target.read_text(encoding="utf-8") if target.exists() else None
+
+                if isinstance(edit.get("content"), str) and edit["content"].strip():
+                    new_content = self._strip_line_number_prefixes(edit["content"])
+                    prev_text = snapshots[target] or ""
+                    self._validate_patched_content(rel_file, prev_text, new_content, raw_issue_blob)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(new_content, encoding="utf-8")
+                    if rel_file not in rel_paths:
+                        rel_paths.append(rel_file)
+                    if rel_file not in touched_rel:
+                        touched_rel.append(rel_file)
+                    continue
+
+                search = self._strip_line_number_prefixes(
+                    str(edit.get("search") or edit.get("old") or edit.get("original") or "")
+                )
+                replace = self._strip_line_number_prefixes(
+                    str(
+                        next(
+                            (edit[k] for k in ("replace", "new", "updated", "replacement") if edit.get(k) is not None),
+                            "",
+                        )
+                    )
+                )
+                start_line = edit.get("start_line")
+                end_line = edit.get("end_line")
+                if not search and start_line is None and not target.exists():
+                    self._validate_patched_content(rel_file, "", replace, raw_issue_blob)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(replace, encoding="utf-8")
+                else:
+                    if not target.exists():
+                        raise RuntimeError(f"Target file does not exist: {rel_file}")
+                    original = target.read_text(encoding="utf-8")
+                    updated = None
+                    if search.strip():
+                        updated = self._apply_flexible_search_replace(original, search, replace)
+                    if updated is None and start_line is not None:
+                        try:
+                            s_i = int(start_line)
+                            e_i = int(end_line if end_line is not None else s_i)
+                            updated = self._apply_line_range_replace(original, s_i, e_i, replace)
+                        except (TypeError, ValueError):
+                            updated = None
+                    if updated is None:
+                        raise RuntimeError(f"Search block / line range did not match in {rel_file}")
+                    if updated == original:
+                        raise RuntimeError(f"Patch made no changes to {rel_file}; provide a non-identical replacement.")
+                    self._validate_patched_content(rel_file, original, updated, raw_issue_blob)
+                    target.write_text(updated, encoding="utf-8")
+
+                if rel_file not in rel_paths:
+                    rel_paths.append(rel_file)
+                if rel_file not in touched_rel:
+                    touched_rel.append(rel_file)
+            return touched_rel
+        except Exception:
+            for snap_path, snap_content in snapshots.items():
+                try:
+                    if snap_content is None:
+                        if snap_path.exists():
+                            snap_path.unlink()
+                    else:
+                        snap_path.write_text(snap_content, encoding="utf-8")
+                except OSError:
+                    pass
+            raise
+
+    def _llm_synthesize_fix(
+        self,
+        ws_path: Path,
+        issue_title: str,
+        issue_body: str,
+        contributing_text: str,
+        failure_output: str,
+        gateway: Optional[ModelGateway] = None,
+        github_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Explores the repo iteratively and synthesizes single- or multi-file fixes via the SWE coder LLM."""
+        coder_gw = gateway
+        cfg = llm_settings_store.get()
+        if coder_gw is None:
+            if "PYTEST_CURRENT_TEST" not in os.environ and cfg.active_provider in ("hermes", "ollama", "auto"):
+                st = check_ollama_status()
+                if not st.get("running"):
+                    start_local_ollama(wait_seconds=6.0)
+            # SWE Agent never uses Hermes (use Ollama/code model, GitHub Models, OpenAI-compatible, or Anthropic)
+            provider_override = "ollama" if cfg.active_provider == "hermes" else None
+            coder_gw = ModelGateway(role="coder", provider=provider_override)
+            if github_token:
+                coder_gw._runtime_github_token = github_token
+
+        all_files = [
+            p
+            for p in self._list_repo_files(ws_path, max_files=25000)
+            if p.suffix in self._SOURCE_EXTS or p.suffix in self._CONFIG_EXTS
+        ]
+        all_rel_paths = [str(p.relative_to(ws_path)).replace("\\", "/") for p in all_files]
+        scored, issue_tokens, content_terms, line_hints = self._rank_issue_files(
+            ws_path, all_files, issue_title, issue_body, failure_output
+        )
+
+        source_scored = [(sc, p) for sc, p in scored if p.suffix in self._SOURCE_EXTS]
+        top_paths = [p for _, p in (source_scored[:8] + [x for x in scored if x not in source_scored[:8]])[:12]]
+        rel_paths = [str(p.relative_to(ws_path)).replace("\\", "/") for p in top_paths]
+
+        issue_excerpt = self._extract_relevant_snippet(
+            issue_body,
+            ["stacktrace", "error:", "fail ", "at ", *issue_tokens],
+            max_chars=1200,
+        )
+
+        # Phase 1 Scout: when running live on large files (> 5.5 KB), pick relevant line ranges first
+        scouted_ranges: Dict[str, List[Tuple[int, int]]] = {}
+        initial_snippet_candidates = (source_scored or scored)[:2]
+        if gateway is None and "PYTEST_CURRENT_TEST" not in os.environ and not failure_output:
+            outlines: Dict[str, str] = {}
+            for _, p in initial_snippet_candidates:
+                rel = str(p.relative_to(ws_path)).replace("\\", "/")
+                try:
+                    content = p.read_text(encoding="utf-8", errors="ignore")
+                    if len(content) > 5500:
+                        outline = self._extract_code_outline(content, max_symbols=30)
+                        if outline:
+                            outlines[rel] = outline
+                except OSError:
+                    continue
+            if outlines:
+                scouted_ranges = self._scout_target_ranges(
+                    coder_gw, issue_title, issue_excerpt, rel_paths, outlines
+                )
+
+        context_snippets = []
+        for idx, (_, p) in enumerate(initial_snippet_candidates):
+            rel = str(p.relative_to(ws_path)).replace("\\", "/")
+            try:
+                content = p.read_text(encoding="utf-8", errors="ignore")
+                explicit_wins = scouted_ranges.get(rel)
+                if not explicit_wins:
+                    focus_line = next(
+                        (ln for hint_k, ln in line_hints.items() if hint_k in rel.lower()),
+                        None,
+                    )
+                    if focus_line:
+                        explicit_wins = [(max(1, focus_line - 20), focus_line + 25)]
+                numbered = self._format_numbered_code_context(
+                    content,
+                    content_terms or issue_tokens,
+                    max_chars=5500 if idx == 0 else 1400,
+                    explicit_ranges=explicit_wins,
+                )
+                context_snippets.append(f"### File: {rel}\n```\n{numbered}\n```")
+            except OSError:
                 continue
 
-            search = edit.get("search") or edit.get("old") or edit.get("original") or ""
-            replace = next(
-                (edit[k] for k in ("replace", "new", "updated", "replacement") if edit.get(k) is not None),
-                "",
-            )
-            if not search and not target.exists():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(replace, encoding="utf-8")
-            else:
-                if not target.exists():
-                    raise RuntimeError(f"Target file does not exist: {rel_file}")
-                original = target.read_text(encoding="utf-8")
-                updated = self._apply_flexible_search_replace(original, search, replace)
-                if updated is None:
-                    raise RuntimeError(f"Search block not found in {rel_file}")
-                if updated == original:
-                    raise RuntimeError(f"Patch made no changes to {rel_file}; provide a non-identical replacement.")
-                raw_issue_blob = f"{issue_title}\n{issue_body}".lower()
-                self._validate_patched_content(rel_file, original, updated, raw_issue_blob)
-                target.write_text(updated, encoding="utf-8")
+        example_path = rel_paths[0] if rel_paths else "target_file"
+        system_prompt = (
+            "You are an autonomous SWE-Agent fixing a GitHub issue in a real git repository (supports simple AND complex multi-file issues).\n"
+            "Output ONLY ONE valid JSON object per turn (no markdown prose).\n"
+            "If the Candidate Files below already contain all needed context, output a final PATCH directly.\n"
+            "If the shown snippet does NOT contain the exact command/handler/feature needed for the GitHub issue, DO NOT guess or invent an edit — use tools first to locate the right code:\n"
+            '1. Search files by name/glob: {"action": "find_files", "pattern": "<substring or glob>"}\n'
+            '2. Grep code/symbols: {"action": "search_code", "query": "<identifier or phrase>", "file_glob": "<optional ext/path filter>"}\n'
+            '3. Read numbered lines: {"action": "read_file", "file": "<relative path>", "start_line": 1, "end_line": 110}\n'
+            '4. Apply edits (single or multiple files): {"action": "patch", "target_file": "...", "reasoning": "...", "continue": false, "edits": [...]}\n'
+            '   Set "continue": true if you want to inspect more files/tests after applying these edits; omit or set false when done.\n'
+            '5. Finish after prior "continue": true patches: {"action": "done", "reasoning": "..."}\n'
+            "CRITICAL EDIT RULES:\n"
+            "- NEVER edit unrelated constants, URLs, imports, or `__init__.py` unless the GitHub issue directly asks to change them.\n"
+            '- Each item in "edits" prefers {"file": "...", "start_line": <int>, "end_line": <int>, "replace": "<complete replacement lines>"} '
+            "covering an ENTIRE function/block from its opening line through its closing `}` / `)` (NEVER include `0100: ` prefixes in `replace`), "
+            'OR {"file": "...", "search": "<exact verbatim lines>", "replace": "<updated lines>"}. For new files use {"file": "...", "content": "<full file>"}.\n'
+            "- NEVER hardcode fake placeholder domains or credentials (no `trusted-origin.com`, `example.com`, etc.).\n"
+            "- Implement complete executable code inside existing methods — NEVER add duplicate `constructor(...)` or stub comments like `// Add ... here`.\n"
+            "- Keep all braces `{}`, parentheses `()`, brackets `[]`, and JSON/Python/TS/Go syntax valid."
+        )
+        retry_note = (
+            f"\nPrevious Iteration Feedback (do NOT change the issue goal; fix the code/tests):\n{failure_output[:600]}\n"
+            if failure_output
+            else ""
+        )
+        base_user_prompt = (
+            f"GitHub Issue Title: {issue_title}\n"
+            f"GitHub Issue Details:\n{issue_excerpt}\n"
+            f"{retry_note}"
+            f"\nContributing:\n{contributing_text[:300]}\n\n"
+            f"Repository Size: {len(all_rel_paths)} files | Top Candidate Files (primary = {example_path}):\n"
+            + "\n".join(rel_paths)
+            + "\n\nFile Contents (1-indexed line numbers shown on left):\n"
+            + "\n\n".join(context_snippets)
+        )
 
+        is_strong_cloud = cfg.active_provider in ("github_models", "openai_compatible", "anthropic")
+        max_agent_turns = 8 if (is_strong_cloud or gateway is not None) else 6
+        turn_max_tokens = 1600 if is_strong_cloud else 1000
+        max_obs_history = 5 if is_strong_cloud else 4
+
+        patched_files: List[str] = []
+        reasonings: List[str] = []
+        observations: List[str] = []
+        last_error: Optional[str] = None
+        prev_resp_text: Optional[str] = None
+        raw_issue_blob = f"{issue_title}\n{issue_body}".lower()
+
+        for turn in range(1, max_agent_turns + 1):
+            turn_prompt = base_user_prompt
+            if observations:
+                turn_prompt += "\n\nExploration & Action History:\n" + "\n\n".join(observations[-max_obs_history:])
+            if turn == max_agent_turns and not patched_files:
+                turn_prompt += '\n\nFINAL TURN: Do not call search/read tools now. Output {"action": "patch", ...} with your concrete edits.'
+
+            resp = coder_gw.generate(role="coder", system=system_prompt, user=turn_prompt, max_tokens=turn_max_tokens)
+            if prev_resp_text is not None and resp.text == prev_resp_text:
+                break
+            prev_resp_text = resp.text
+
+            try:
+                parsed = LLMClient.extract_json(resp.text)
+            except Exception as parse_exc:
+                last_error = str(parse_exc)
+                observations.append(f"[Turn {turn} Parse Error]: {parse_exc}. Output strictly valid JSON.")
+                continue
+
+            action = str(parsed.get("action") or "").strip().lower()
+            has_inline_edit = bool(
+                parsed.get("edits")
+                or parsed.get("content") is not None
+                or parsed.get("replace") is not None
+                or parsed.get("search") is not None
+                or parsed.get("start_line") is not None
+            )
+
+            if action == "find_files":
+                pat = str(parsed.get("pattern") or parsed.get("query") or "")
+                out = self._agent_find_files(all_rel_paths, pat)
+                observations.append(f"[Turn {turn} find_files pattern='{pat}']:\n{out}")
+                continue
+
+            if action in ("search_code", "grep", "search"):
+                q = str(parsed.get("query") or parsed.get("pattern") or "")
+                fg = str(parsed.get("file_glob") or parsed.get("glob") or "")
+                out = self._agent_search_code(ws_path, all_files, q, file_glob=fg)
+                observations.append(f"[Turn {turn} search_code query='{q}' file_glob='{fg}']:\n{out}")
+                continue
+
+            if action == "read_file":
+                rf = str(parsed.get("file") or parsed.get("path") or parsed.get("target_file") or "")
+                sl = parsed.get("start_line", 1)
+                el = parsed.get("end_line", 110)
+                out = self._agent_read_file(ws_path, all_rel_paths, rf, start_line=sl, end_line=el)
+                observations.append(f"[Turn {turn} read_file '{rf}']:\n{out}")
+                continue
+
+            if action == "done":
+                if patched_files:
+                    if parsed.get("reasoning"):
+                        reasonings.append(str(parsed["reasoning"]))
+                    break
+                last_error = "Coder LLM called 'done' before applying any edits."
+                observations.append(f"[Turn {turn} Tool Error]: {last_error}")
+                continue
+
+            if action in ("patch", "") or has_inline_edit:
+                edits = parsed.get("edits") or []
+                if not edits and has_inline_edit:
+                    edits = [parsed]
+                if not edits:
+                    last_error = "Coder LLM returned no edits."
+                    observations.append(f"[Turn {turn} Error]: 'edits' is empty. Either explore with find_files/search_code/read_file or provide concrete edits.")
+                    continue
+                try:
+                    applied = self._apply_patch_edits(
+                        ws_path=ws_path,
+                        edits=edits,
+                        default_target_file=str(parsed.get("target_file") or ""),
+                        rel_paths=all_rel_paths,
+                        raw_issue_blob=raw_issue_blob,
+                    )
+                    for rf in applied:
+                        if rf not in patched_files:
+                            patched_files.append(rf)
+                    if parsed.get("reasoning"):
+                        reasonings.append(str(parsed["reasoning"]))
+                    if not bool(parsed.get("continue", False)):
+                        break
+                    observations.append(
+                        f"[Turn {turn} Patched Files]: {', '.join(applied)}. Continue inspecting/updating remaining files or tests, then emit action='done' or final patch."
+                    )
+                    continue
+                except Exception as patch_exc:
+                    last_error = str(patch_exc)
+                    observations.append(f"[Turn {turn} Patch Error — batch rolled back]: {patch_exc}")
+                    continue
+
+            last_error = f"Unsupported SWE agent action '{action}'."
+            observations.append(f"[Turn {turn} Tool Error]: {last_error}")
+
+        if not patched_files:
+            raise RuntimeError(last_error or "Coder LLM returned no edits.")
+
+        primary_target = patched_files[0]
+        summary_reason = "; ".join(dict.fromkeys(r.strip() for r in reasonings if r.strip()))
         return {
-            "target_file": parsed.get("target_file") or edits[0].get("file", ""),
-            "reasoning": parsed.get("reasoning", "Synthesized fix via SWE coder agent."),
+            "target_file": primary_target,
+            "modified_files": patched_files,
+            "reasoning": summary_reason or f"Synthesized fix across {len(patched_files)} file(s) via SWE coder agent.",
         }
 
     @staticmethod
@@ -1206,9 +1801,93 @@ class SweAgentManager:
             import ast
 
             try:
-                ast.parse(updated)
+                upd_tree = ast.parse(updated)
             except SyntaxError as exc:
                 raise RuntimeError(f"Python syntax error in patched {rel_file}: {exc.msg}") from exc
+
+            if original.strip():
+                try:
+                    orig_tree = ast.parse(original)
+                except SyntaxError:
+                    orig_tree = None
+                if orig_tree is not None:
+                    def _top_defs(tree: ast.Module) -> Set[str]:
+                        names: Set[str] = set()
+                        for stmt in tree.body:
+                            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                                names.add(stmt.name)
+                            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                                for al in stmt.names:
+                                    names.add(al.asname or al.name.split(".")[0])
+                            elif isinstance(stmt, ast.Assign):
+                                for t in stmt.targets:
+                                    if isinstance(t, ast.Name):
+                                        names.add(t.id)
+                            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                                names.add(stmt.target.id)
+                        return names
+
+                    orig_defs = _top_defs(orig_tree)
+                    upd_defs = _top_defs(upd_tree)
+                    all_upd_defined: Set[str] = set(upd_defs)
+                    for node in ast.walk(upd_tree):
+                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                            all_upd_defined.add(node.id)
+                        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            all_upd_defined.add(node.name)
+                        elif isinstance(node, ast.arg):
+                            all_upd_defined.add(node.arg)
+                        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                            for al in node.names:
+                                all_upd_defined.add(al.asname or al.name.split(".")[0])
+
+                    removed = orig_defs - all_upd_defined
+                    if removed:
+                        loaded = {
+                            node.id
+                            for node in ast.walk(upd_tree)
+                            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                        }
+                        dangling = sorted(removed & loaded)
+                        if dangling:
+                            raise RuntimeError(
+                                f"Patch removed definition '{dangling[0]}' which is still referenced in {rel_file} (would raise NameError)."
+                            )
+
+                # Reject accidental consecutive duplicate statements introduced by patch
+                orig_dups: Set[str] = set()
+                prev_o = ""
+                for ln in original.splitlines():
+                    s = ln.strip()
+                    if s and s == prev_o:
+                        orig_dups.add(s)
+                    prev_o = s
+                prev_u = ""
+                for ln in updated.splitlines():
+                    s = ln.strip()
+                    if (
+                        len(s) >= 12
+                        and s == prev_u
+                        and s not in orig_dups
+                        and s not in {"pass", "continue", "break", "return"}
+                    ):
+                        raise RuntimeError(
+                            f"Patch introduced consecutive duplicate statement '{s[:50]}' in {rel_file}."
+                        )
+                    prev_u = s
+        elif suffix == ".json":
+            orig_valid = False
+            if original.strip():
+                try:
+                    json.loads(original)
+                    orig_valid = True
+                except Exception:
+                    orig_valid = False
+            if not original.strip() or orig_valid:
+                try:
+                    json.loads(updated)
+                except Exception as exc:
+                    raise RuntimeError(f"JSON syntax error in patched {rel_file}: {exc}") from exc
         elif suffix in {".go", ".js", ".jsx", ".ts", ".tsx", ".java", ".rs", ".c", ".cpp", ".cs"}:
             def _strip_quotes(src: str) -> str:
                 # Single-pass alternation so apostrophes/quotes inside comments never swallow subsequent code
@@ -1231,6 +1910,33 @@ class SweAgentManager:
                     raise RuntimeError(
                         f"Patch introduced invalid syntax sequence '{broken_seq}' in {rel_file}."
                     )
+            if suffix in {".ts", ".tsx", ".js", ".jsx"} and original.strip():
+                if upd_clean.count("constructor(") > orig_clean.count("constructor(") and orig_clean.count("constructor(") >= 1:
+                    raise RuntimeError(
+                        f"Patch added a duplicate constructor in {rel_file}; edit the existing methods (e.g. ngAfterViewInit) instead."
+                    )
+                # Reject `import ...` accidentally inserted inside a class/method body
+                first_class_or_fn = re.search(r"^\s*(?:export\s+)?(?:class|function)\s+", updated, re.MULTILINE)
+                if first_class_or_fn:
+                    after_decl = updated[first_class_or_fn.start() :]
+                    if re.search(r"^\s*import\s+", after_decl, re.MULTILINE) and not re.search(
+                        r"^\s*import\s+", original[first_class_or_fn.start() :] if first_class_or_fn.start() < len(original) else "", re.MULTILINE
+                    ):
+                        raise RuntimeError(
+                            f"Patch placed an `import` statement inside a class/method body in {rel_file}; place imports only at top of file or use existing globals/browser APIs."
+                        )
+
+        # Reject invented placeholder domains or stub-only TODO comments not present in original code/issue
+        if (
+            re.search(r"//\s*(?:add\s+(?:the\s+)?[a-z0-9 _-]{3,40}\s+here|existing code|rest of|todo\b)", updated.lower())
+            and not re.search(
+                r"//\s*(?:add\s+(?:the\s+)?[a-z0-9 _-]{3,40}\s+here|existing code|rest of|todo\b)",
+                original.lower(),
+            )
+        ):
+            raise RuntimeError(
+                f"Patch added a placeholder stub comment in {rel_file}; implement complete executable logic without '// Existing code' or '// Add ... here' stubs."
+            )
 
         # Reject invented placeholder domains not present in original code or issue description
         for bad in (

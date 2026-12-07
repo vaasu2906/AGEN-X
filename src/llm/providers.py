@@ -29,7 +29,7 @@ import requests
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 DEFAULT_LLM_SETTINGS_PATH = DATA_DIR / "llm_settings.json"
 
-SUPPORTED_PROVIDERS = ("auto", "hermes", "ollama", "vllm", "openai_compatible", "anthropic")
+SUPPORTED_PROVIDERS = ("auto", "hermes", "ollama", "vllm", "openai_compatible", "github_models", "anthropic")
 
 
 @dataclass
@@ -42,6 +42,8 @@ class LLMProviderConfig:
     hermes_model: str = "hermes3:8b"
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
+    github_models_base_url: str = "https://models.github.ai/inference"
+    github_models_model: str = "openai/gpt-4o-mini"
     anthropic_model: str = "claude-sonnet-4-6"
     allow_cloud_fallback: bool = False
     temperature: float = 0.2
@@ -58,6 +60,11 @@ class LLMProviderConfig:
         data = asdict(self)
         data["has_openai_key"] = bool(os.environ.get("OPENAI_API_KEY") or _RUNTIME_KEYS.get("openai_api_key"))
         data["has_hermes_key"] = bool(os.environ.get("HERMES_API_KEY") or _RUNTIME_KEYS.get("hermes_api_key"))
+        data["has_github_models_key"] = bool(
+            os.environ.get("GITHUB_MODELS_TOKEN")
+            or os.environ.get("GITHUB_TOKEN")
+            or _RUNTIME_KEYS.get("github_models_api_key")
+        )
         data["has_anthropic_key"] = bool(
             os.environ.get("ANTHROPIC_API_KEY") or _RUNTIME_KEYS.get("anthropic_api_key")
         )
@@ -105,6 +112,10 @@ class LLMSettingsStore:
             hermes_model=os.environ.get("HERMES_MODEL", "hermes3:8b"),
             openai_base_url=os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
             openai_model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+            github_models_base_url=os.environ.get(
+                "GITHUB_MODELS_BASE_URL", "https://models.github.ai/inference"
+            ),
+            github_models_model=os.environ.get("GITHUB_MODELS_MODEL", "openai/gpt-4o-mini"),
             anthropic_model=os.environ.get("AGENTIC_DEFAULT_MODEL", "claude-sonnet-4-6"),
             allow_cloud_fallback=os.environ.get("AGENTIC_ALLOW_CLOUD_FALLBACK", "0") == "1",
             rag_embedding_provider=(os.environ.get("RAG_EMBEDDING_PROVIDER") or "auto").strip().lower(),
@@ -148,6 +159,8 @@ class LLMSettingsStore:
                 "hermes_model",
                 "openai_base_url",
                 "openai_model",
+                "github_models_base_url",
+                "github_models_model",
                 "anthropic_model",
                 "rag_embedding_provider",
                 "rag_embedding_model",
@@ -168,7 +181,7 @@ class LLMSettingsStore:
                 self._config.max_tokens = int(patch["max_tokens"])
 
             # Optional session-only API keys (stored ONLY in memory, never saved to JSON)
-            for key_name in ("openai_api_key", "hermes_api_key", "anthropic_api_key"):
+            for key_name in ("openai_api_key", "github_models_api_key", "hermes_api_key", "anthropic_api_key"):
                 if key_name in patch and isinstance(patch[key_name], str) and patch[key_name].strip():
                     _RUNTIME_KEYS[key_name] = patch[key_name].strip()
 
@@ -185,6 +198,12 @@ llm_settings_store = LLMSettingsStore()
 def get_provider_api_key(provider: str) -> Optional[str]:
     if provider == "openai_compatible":
         return _RUNTIME_KEYS.get("openai_api_key") or os.environ.get("OPENAI_API_KEY")
+    if provider == "github_models":
+        return (
+            _RUNTIME_KEYS.get("github_models_api_key")
+            or os.environ.get("GITHUB_MODELS_TOKEN")
+            or os.environ.get("GITHUB_TOKEN")
+        )
     if provider == "hermes":
         return (
             _RUNTIME_KEYS.get("hermes_api_key")

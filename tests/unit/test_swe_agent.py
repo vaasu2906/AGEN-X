@@ -480,3 +480,288 @@ class TestSweAgentManager:
             issue_body="pie-chart.component.ts fails in Angular stats tab.",
         )
         assert cmd is None
+
+    def test_line_range_edit_and_outline_navigation_work_cleanly(self, manager, tmp_path):
+        ws = tmp_path / "ts_repo"
+        ws.mkdir()
+        src = ws / "pie.ts"
+        src.write_text(
+            "export class PieChart {\n"
+            "  ngAfterViewInit(): void {\n"
+            "    google.charts.setOnLoadCallback(() => {\n"
+            "      this.redraw();\n"
+            "    });\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        outline = SweAgentManager._extract_code_outline(src.read_text(encoding="utf-8"))
+        assert "L0001: export class PieChart" in outline
+        assert "L0002: ngAfterViewInit(): void {" in outline
+
+        mock_gw = Mock()
+        mock_gw.generate.return_value = Mock(
+            text=(
+                '{"target_file": "pie.ts", "reasoning": "Ensure chart loader initialized.", '
+                '"edits": [{"file": "pie.ts", "start_line": 2, "end_line": 6, '
+                '"replace": "  ngAfterViewInit(): void {\\n    if (typeof google !== \'undefined\') {\\n'
+                '      google.charts.setOnLoadCallback(() => {\\n        this.redraw();\\n      });\\n    }\\n  }"}]}'
+            )
+        )
+        res = manager._llm_synthesize_fix(
+            ws_path=ws,
+            issue_title="Pie chart fails",
+            issue_body="pie.ts throws google is not defined",
+            contributing_text="",
+            failure_output="",
+            gateway=mock_gw,
+        )
+        assert res["target_file"] == "pie.ts"
+        updated_txt = src.read_text(encoding="utf-8")
+        assert "typeof google !== 'undefined'" in updated_txt
+        SweAgentManager._validate_patched_content("pie.ts", "", updated_txt, "")
+
+        # Duplicate constructor or stub comment must be rejected
+        orig_with_ctor = "export class PieChart {\n  constructor() {}\n}\n"
+        dup_ctor = orig_with_ctor.replace("}", "  constructor() {}\n}")
+        with pytest.raises(RuntimeError, match="duplicate constructor"):
+            SweAgentManager._validate_patched_content("pie.ts", orig_with_ctor, dup_ctor, "")
+
+        # Mid-class import and // Existing code stub comment must also be rejected
+        bad_import = orig_with_ctor.replace("constructor() {}", "constructor() {\n    import { x } from 'pkg';\n  }")
+        with pytest.raises(RuntimeError, match="import"):
+            SweAgentManager._validate_patched_content("pie.ts", orig_with_ctor, bad_import, "")
+
+        bad_stub = orig_with_ctor.replace("constructor() {}", "constructor() {\n    // Existing code\n  }")
+        with pytest.raises(RuntimeError, match="placeholder stub"):
+            SweAgentManager._validate_patched_content("pie.ts", orig_with_ctor, bad_stub, "")
+
+    def test_multi_turn_agentic_exploration_and_multi_file_patch_with_rollback(self, manager, tmp_path):
+        import json as _json
+
+        ws = tmp_path / "major_repo"
+        (ws / "examples" / "app-crm-minimal" / "src" / "components" / "layout" / "gh-banner").mkdir(parents=True)
+        (ws / "examples" / "app-crm-minimal" / "src" / "pages" / "calendar").mkdir(parents=True)
+        (ws / "examples" / "app-crm-minimal" / "src" / "utils").mkdir(parents=True)
+
+        # Distractor banner file that should NOT trap the agent
+        (ws / "examples" / "app-crm-minimal" / "src" / "components" / "layout" / "gh-banner" / "index.tsx").write_text(
+            "export const GhBanner = () => <div>CRM Example GitHub</div>;\n",
+            encoding="utf-8",
+        )
+        cal_page = ws / "examples" / "app-crm-minimal" / "src" / "pages" / "calendar" / "show.ts"
+        cal_page.write_text(
+            "import { normalizeAllDayEnd } from '../../utils/date';\n"
+            "export function formatCalendarEvent(ev: { allDay: boolean; end: string }) {\n"
+            "  return { ...ev, end: normalizeAllDayEnd(ev.end, ev.allDay) };\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        date_util = ws / "examples" / "app-crm-minimal" / "src" / "utils" / "date.ts"
+        date_util.write_text(
+            "export function helper() { return 1; }\n"
+            "export function normalizeAllDayEnd(end: string, allDay: boolean): string {\n"
+            "  return allDay ? prevDay(end) : end;\n"
+            "}\n"
+            "function prevDay(d: string) { return d; }\n",
+            encoding="utf-8",
+        )
+
+        # Simulate realistic multi-turn SWE reasoning:
+        # Turn 1: find_files -> discovers utils/date.ts & calendar/show.ts
+        # Turn 2: search_code -> finds normalizeAllDayEnd usage across files
+        # Turn 3: read_file -> inspects exact numbered lines of utils/date.ts
+        # Turn 4: bad patch (syntax error / unbalanced braces) -> rolled back cleanly without aborting
+        # Turn 5: valid multi-file patch updating utils/date.ts + adding utils/date.test.ts with continue=True
+        # Turn 6: done
+        responses = [
+            Mock(text=_json.dumps({"action": "find_files", "pattern": "calendar"})),
+            Mock(text=_json.dumps({"action": "search_code", "query": "normalizeAllDayEnd"})),
+            Mock(text=_json.dumps({"action": "read_file", "file": "examples/app-crm-minimal/src/utils/date.ts", "start_line": 1, "end_line": 20})),
+            Mock(text=_json.dumps({
+                "action": "patch",
+                "target_file": "examples/app-crm-minimal/src/utils/date.ts",
+                "edits": [{"file": "examples/app-crm-minimal/src/utils/date.ts", "start_line": 2, "end_line": 4, "replace": "export function normalizeAllDayEnd(end: string) { return end;"}],
+            })),
+            Mock(text=_json.dumps({
+                "action": "patch",
+                "target_file": "examples/app-crm-minimal/src/utils/date.ts",
+                "reasoning": "Keep inclusive all-day end date and add regression test.",
+                "continue": True,
+                "edits": [
+                    {
+                        "file": "examples/app-crm-minimal/src/utils/date.ts",
+                        "start_line": 2,
+                        "end_line": 4,
+                        "replace": "export function normalizeAllDayEnd(end: string, allDay: boolean): string {\n  return allDay ? end : end;\n}",
+                    },
+                    {
+                        "file": "examples/app-crm-minimal/src/utils/date.test.ts",
+                        "content": "import { normalizeAllDayEnd } from './date';\nexport const ok = normalizeAllDayEnd('2026-01-10', true) === '2026-01-10';\n",
+                    },
+                ],
+            })),
+            Mock(text=_json.dumps({"action": "done", "reasoning": "Verified both implementation and test file."})),
+        ]
+        mock_gw = Mock()
+        mock_gw.generate.side_effect = responses
+
+        res = manager._llm_synthesize_fix(
+            ws_path=ws,
+            issue_title="[BUG] CRM example: all-day calendar events end one day early",
+            issue_body="CRM example all-day calendar event end date is off by one day.",
+            contributing_text="",
+            failure_output="",
+            gateway=mock_gw,
+        )
+
+        assert mock_gw.generate.call_count == 6
+        assert "examples/app-crm-minimal/src/utils/date.ts" in res["modified_files"]
+        assert "examples/app-crm-minimal/src/utils/date.test.ts" in res["modified_files"]
+        assert "return allDay ? end : end;" in date_util.read_text(encoding="utf-8")
+        assert (ws / "examples" / "app-crm-minimal" / "src" / "utils" / "date.test.ts").exists()
+        # Verify Turn 4 error feedback was passed to Turn 5 prompt cleanly
+        turn5_prompt = mock_gw.generate.call_args_list[4].kwargs["user"]
+        assert "unbalanced braces" in turn5_prompt or "Patch Error" in turn5_prompt
+
+    def test_list_repo_files_git_fast_path_and_json_validation(self, tmp_path):
+        import subprocess as _sp
+
+        ws = tmp_path / "git_monorepo"
+        ws.mkdir()
+        _sp.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+        (ws / "pkg.json").write_text('{"name": "demo"}\n', encoding="utf-8")
+        (ws / "sub" / "mod.py").parent.mkdir(parents=True)
+        (ws / "sub" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        _sp.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+
+        listed = SweAgentManager._list_repo_files(ws, max_files=25000)
+        rels = {str(p.relative_to(ws)).replace("\\", "/") for p in listed}
+        assert {"pkg.json", "sub/mod.py"}.issubset(rels)
+
+        with pytest.raises(RuntimeError, match="JSON syntax error"):
+            SweAgentManager._validate_patched_content("pkg.json", '{"name": "demo"}', '{"name": }', "")
+
+    def test_python_ast_guard_blocks_removed_referenced_symbol_and_duplicate_line(self):
+        orig = (
+            'from url import URL\n'
+            'HOMEPAGE = URL.parse("https://bowtie.report/")\n'
+            'DOCS = URL.parse("https://docs.bowtie.report/")\n'
+            'GITHUB = URL.parse("https://github.com/")\n'
+            'ORG_NAME = "bowtie-json-schema"\n'
+            'ORG = GITHUB / ORG_NAME\n'
+        )
+        # Removing GITHUB breaks ORG = GITHUB / ORG_NAME
+        broken_ref = orig.replace('GITHUB = URL.parse("https://github.com/")', 'DOCS = URL.parse("https://docs.bowtie.report/")')
+        with pytest.raises(RuntimeError, match="removed definition 'GITHUB'"):
+            SweAgentManager._validate_patched_content("bowtie/__init__.py", orig, broken_ref, "")
+
+        # Even when not breaking a reference, introducing consecutive duplicate statement is blocked
+        dup_only = orig.replace(
+            'DOCS = URL.parse("https://docs.bowtie.report/")',
+            'DOCS = URL.parse("https://docs.bowtie.report/")\nDOCS = URL.parse("https://docs.bowtie.report/")',
+        )
+        with pytest.raises(RuntimeError, match="consecutive duplicate"):
+            SweAgentManager._validate_patched_content("bowtie/__init__.py", orig, dup_only, "")
+
+    def test_bowtie_style_url_ignored_in_ranking_and_collection_dep_error_skipped(self, manager, tmp_path):
+        ws = tmp_path / "bowtie_like"
+        (ws / "bowtie" / "tests").mkdir(parents=True)
+        (ws / "implementations" / "java-json-schema").mkdir(parents=True)
+        (ws / "bowtie" / "__init__.py").write_text('from url import URL\nGITHUB = URL.parse("https://github.com/")\n', encoding="utf-8")
+        (ws / "bowtie" / "_cli.py").write_text(
+            "async def filter_implementations():\n    pass\n",
+            encoding="utf-8",
+        )
+        (ws / "bowtie" / "_github.py").write_text(
+            "def versions_of(name: str):\n    return []\n",
+            encoding="utf-8",
+        )
+        (ws / "bowtie" / "tests" / "test_cli.py").write_text(
+            "import bowtie\ndef test_cli_ok():\n    assert True\n",
+            encoding="utf-8",
+        )
+        (ws / "implementations" / "java-json-schema" / "matrix-versions.json").write_text("[]\n", encoding="utf-8")
+
+        issue_body = (
+            "Similar to `filter-implementations` command, show available versions.\n"
+            "For repo harnesses we read `https://raw.githubusercontent.com/bowtie-json-schema/bowtie/main/implementations/<name>/matrix-versions.json`."
+        )
+        files = [
+            ws / "bowtie" / "__init__.py",
+            ws / "bowtie" / "_cli.py",
+            ws / "bowtie" / "_github.py",
+            ws / "implementations" / "java-json-schema" / "matrix-versions.json",
+        ]
+        scored, _, _, _ = SweAgentManager._rank_issue_files(
+            ws,
+            files,
+            "Add a command to bowtie to show available versions for an implementation",
+            issue_body,
+            "",
+        )
+        top_rel = str(scored[0][1].relative_to(ws)).replace("\\", "/")
+        assert top_rel in {"bowtie/_cli.py", "bowtie/_github.py"}
+        assert "matrix-versions.json" != top_rel
+        assert "bowtie/__init__.py" != top_rel
+
+        # Build a bare repo whose __init__.py imports a missing external package (`fake_external_url_dep`)
+        # so real `pytest -q` crashes during collection (`ERROR collecting ...`), verifying Step 4 skips it.
+        upstream = tmp_path / "bowtie_upstream.git"
+        fork = tmp_path / "bowtie_fork.git"
+        seed = tmp_path / "bowtie_seed"
+        _git(tmp_path, "init", "--bare", "-b", "main", str(upstream))
+        _git(tmp_path, "clone", str(upstream), str(seed))
+        _git(seed, "config", "user.email", "dev@example.com")
+        _git(seed, "config", "user.name", "Dev")
+        (seed / "bowtie" / "tests").mkdir(parents=True)
+        (seed / "bowtie" / "__init__.py").write_text("from fake_external_url_dep import URL\n", encoding="utf-8")
+        (seed / "bowtie" / "_cli.py").write_text("async def filter_implementations():\n    pass\n", encoding="utf-8")
+        (seed / "bowtie" / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (seed / "bowtie" / "tests" / "test_cli.py").write_text("import bowtie\ndef test_ok():\n    assert True\n", encoding="utf-8")
+        _git(seed, "add", ".")
+        _git(seed, "commit", "-m", "seed bowtie repo")
+        _git(seed, "push", "origin", "main")
+        _git(tmp_path, "clone", "--bare", str(upstream), str(fork))
+
+        def mock_get(url, headers=None, timeout=10.0, **kwargs):
+            resp = Mock()
+            if url.endswith("/user"):
+                resp.status_code = 200
+                resp.json.return_value = {"login": "dev-user"}
+                resp.headers = {"X-OAuth-Scopes": "public_repo"}
+                return resp
+            if "/issues/1928" in url:
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "number": 1928,
+                    "state": "open",
+                    "title": "Add a command to bowtie to show available versions for an implementation",
+                    "body": issue_body,
+                    "assignees": [],
+                }
+                return resp
+            resp.status_code = 200
+            resp.json.return_value = {"default_branch": "main"}
+            return resp
+
+        def fixer(ws_arg: Path, issue: dict, contributing: str) -> dict:
+            (ws_arg / "bowtie" / "_cli.py").write_text(
+                "async def filter_implementations():\n    pass\n\nasync def versions():\n    pass\n",
+                encoding="utf-8",
+            )
+            return {"target_file": "bowtie/_cli.py", "reasoning": "Added versions command"}
+
+        with patch("requests.get", side_effect=mock_get):
+            run = manager.start_resolution(
+                issue_url="https://github.com/bowtie-json-schema/bowtie/issues/1928",
+                github_token="ghp_test_token_1234567890",
+                require_approval=True,
+                clone_url_override=str(upstream),
+                fork_url_override=str(fork),
+                fixer_fn=fixer,
+            )
+
+        assert run.status == "awaiting_approval"
+        assert run.steps[3]["details"] == "Codebase inspected"
+        assert any("Baseline pytest skipped" in entry["message"] for entry in run.logs)

@@ -1371,5 +1371,96 @@
     "details": {
       "session_id": "sess_183fb454"
     }
+  },
+  {
+    "id": "act_445d2cefea",
+    "timestamp": "2026-12-07T05:45:25.152284+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_5cc89b87"
+    }
+  },
+  {
+    "id": "act_727e1c8a56",
+    "timestamp": "2026-12-07T05:45:28.468394+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_5cc89b87"
+    }
+  },
+  {
+    "id": "act_f97a2d90a8",
+    "timestamp": "2026-12-07T06:37:20.011956+00:00",
+    "user_email": "vasusinghal2906@gmail.com",
+    "user_name": "Vasu Singhal",
+    "user_role": "admin",
+    "action": "swe_task",
+    "summary": "Started SWE issue resolution: https://github.com/bowtie-json-schema/bowtie/issues/1928",
+    "status": "running",
+    "details": {
+      "run_id": "swe_f58e4795"
+    }
+  },
+  {
+    "id": "act_fe548bf736",
+    "timestamp": "2026-12-07T06:45:24.867799+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_4509a76b"
+    }
+  },
+  {
+    "id": "act_2b2ce698b1",
+    "timestamp": "2026-12-07T06:45:29.499197+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_4509a76b"
+    }
+  },
+  {
+    "id": "act_c3337c0532",
+    "timestamp": "2026-12-07T06:47:44.456951+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_session_created",
+    "summary": "Started agent session 'Todo App'",
+    "status": "info",
+    "details": {
+      "session_id": "sess_1ef99eb0"
+    }
+  },
+  {
+    "id": "act_5c2c146b72",
+    "timestamp": "2026-12-07T06:47:55.575037+00:00",
+    "user_email": "anonymous@local",
+    "user_name": "anonymous",
+    "user_role": "operator",
+    "action": "agent_message",
+    "summary": "Agent message: build a todo app with auth and tests",
+    "status": "completed",
+    "details": {
+      "session_id": "sess_1ef99eb0"
+    }
   }
 ]
